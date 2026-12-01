@@ -28,6 +28,10 @@ public:
     // 项目管理相关接口
     ADD_METHOD_TO(GitlabController::inviteToProject, "/api/gitlab/project/invite", Post, "AuthFilter", "SuperAdminFilter");
 
+    // 注册补偿同步任务管理接口
+    ADD_METHOD_TO(GitlabController::listSyncTasks, "/api/gitlab/sync/tasks", Get, "AuthFilter", "SuperAdminFilter");
+    ADD_METHOD_TO(GitlabController::recoverSyncTasks, "/api/gitlab/sync/recover", Post, "AuthFilter", "SuperAdminFilter");
+
     METHOD_LIST_END
 
     /**
@@ -71,4 +75,18 @@ public:
      * @return 响应对象
      */
     Task<HttpResponsePtr> inviteToProject(HttpRequestPtr req);
+
+    /**
+     * @brief 查询注册阶段失败的 GitLab 同步补偿任务列表
+     * @param req HTTP请求对象
+     * @return 响应对象
+     */
+    Task<HttpResponsePtr> listSyncTasks(HttpRequestPtr req);
+
+    /**
+     * @brief 手动触发 GitLab 同步补偿任务恢复
+     * @param req HTTP请求对象
+     * @return 响应对象
+     */
+    Task<HttpResponsePtr> recoverSyncTasks(HttpRequestPtr req);
 };

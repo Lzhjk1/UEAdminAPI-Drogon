@@ -62,18 +62,18 @@
 | | -502 | `ApiError_PlatformAlreadyBound` | 该平台已经绑定过账号 (第三方注册时) |
 | | -309 | `ApiError_UserCreationFailure` | 创建用户失败 (回滚发生) |
 | | -510 | `ApiError_ThirdPartyInfoCreationFailure` | 创建第三方登录信息失败 |
-| | -601 | `ApiError_GitLabAccountCreationFailure` | 创建 GitLab 账号失败 |
-| | -603 | `ApiError_GitLabProjectInvitationFailure` | 邀请用户加入项目失败 |
-| | -604 | `ApiError_GitLabTokenCreationFailure` | 创建 GitLab Impersonation Token失败 |
-| **/api/user/create/phone** (POST)<br>**/api/user/create/email** (POST) | 0 | `ApiError_Success` | 注册成功 (返回 username, password) |
+| | -601 | `ApiError_GitLabAccountCreationFailure` | 创建 GitLab 账号失败（当前仅记入 `gitlab_sync_task`，不阻断注册） |
+| | -603 | `ApiError_GitLabProjectInvitationFailure` | 邀请用户加入项目失败（当前仅记入 `gitlab_sync_task`，不阻断注册） |
+| | -604 | `ApiError_GitLabTokenCreationFailure` | 创建 GitLab Impersonation Token失败（当前仅记入 `gitlab_sync_task`，不阻断注册） |
+| **/api/user/create/phone** (POST)<br>**/api/user/create/email** (POST) | 0 | `ApiError_Success` | 注册成功 (返回 username, password, userId, gitlabSynced) |
 | | -102 | `ApiError_MissingRequiredArgs` | 缺少必填项: ... |
 | | -401 | `ApiError_InvalidVerifyCode` | 验证码错误 |
 | | -401 | `ApiError_InvalidVerifyCode` | ActionToken 无效、已过期或无权执行此操作 |
 | | -304 | `ApiError_EmailAlreadyExists` | 邮箱已存在 |
 | | -305 | `ApiError_PhoneAlreadyExists` | 手机号已存在 |
-| | -601 | `ApiError_GitLabAccountCreationFailure` | 创建 GitLab 账号失败 |
-| | -603 | `ApiError_GitLabProjectInvitationFailure` | 邀请用户加入项目失败 |
-| | -604 | `ApiError_GitLabTokenCreationFailure` | 创建 GitLab Impersonation Token失败 |
+| | -601 | `ApiError_GitLabAccountCreationFailure` | 创建 GitLab 账号失败（当前仅记入 `gitlab_sync_task`，不阻断注册） |
+| | -603 | `ApiError_GitLabProjectInvitationFailure` | 邀请用户加入项目失败（当前仅记入 `gitlab_sync_task`，不阻断注册） |
+| | -604 | `ApiError_GitLabTokenCreationFailure` | 创建 GitLab Impersonation Token失败（当前仅记入 `gitlab_sync_task`，不阻断注册） |
 | **/api/user/check_exist** (GET) | 0 | `ApiError_Success` | 用户已存在/不存在 |
 | | -102 | `ApiError_MissingRequiredArgs` | 缺少参数: target |
 | | -203 | `ApiError_TokenMissing` | 缺少Token |
@@ -208,6 +208,20 @@
 | **/api/gitlab/project/invite** | `success: false` | 用户GitLab信息不存在 |
 | | `success: false` | 无效的访问级别 |
 | | `success: false` | 邀请用户加入GitLab项目失败 |
+
+#### GitLab 同步补偿接口（标准 `ApiErrorCode` 响应格式）
+
+| 接口路径 (Method) | 错误码 (Code) | 枚举名称 (Enum) | 说明/默认信息 |
+| :--- | :--- | :--- | :--- |
+| **/api/gitlab/sync/tasks** (GET) | 0 | `ApiError_Success` | 查询成功 |
+| | -105 | `ApiError_InvalidOperation` | limit/offset 非整数或 status 过滤条件无效 |
+| | -104 | `ApiError_DatabaseError` | 查询同步任务失败 |
+| | -203 / -807 | `ApiError_TokenMissing` / `ApiError_AdminPrivilegeRequired` | 未登录或非厂商超级管理员 |
+| **/api/gitlab/sync/recover** (POST) | 0 | `ApiError_Success` | 补偿恢复执行完成（或正在执行中已跳过） |
+| | -101 | `ApiError_InvalidJsonFormat` | 请求体必须是JSON格式 |
+| | -105 | `ApiError_InvalidOperation` | taskId/userId/limit 参数必须是整数 |
+| | -104 | `ApiError_DatabaseError` | 查询待恢复任务失败 |
+| | -203 / -807 | `ApiError_TokenMissing` / `ApiError_AdminPrivilegeRequired` | 未登录或非厂商超级管理员 |
 
 ### 7. OAuth2 设备登录模块 (OAuth2 Device Login Controller)
 

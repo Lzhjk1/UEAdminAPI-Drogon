@@ -212,7 +212,7 @@ GitLab 相关接口目前使用独立的响应格式：
 - **Method**: `POST`
 - **Headers**:
   - `X-Action-Token`: (Required) 操作授权令牌，通过 `/api/user/action_token/anonymous` (mfaType: "Register") 获取
-- **Description**: `X-Action-Token` 绑定了申请时的 `target`，请求体中的 `email` 或 `phone/tel` 需与该 `target` 一致。
+- **Description**: `X-Action-Token` 绑定了申请时的 `target`，请求体中的 `email` 或 `phone/tel` 需与该 `target` 一致。注册成功后会尝试联动在 GitLab 创建账号、加入默认项目并签发令牌；若 GitLab 暂不可用或联动步骤失败，**不会阻塞注册**，失败断点会记录到 `gitlab_sync_task` 数据表等待后续恢复。
 - **Content-Type**: `application/json`
 - **Body**:
   ```json
@@ -235,7 +235,8 @@ GitLab 相关接口目前使用独立的响应格式：
     "code": 0,
     "msg": "创建用户成功",
     "data": {
-      "userId": 2
+      "userId": 2,
+      "gitlabSynced": true
     }
   }
   ```
@@ -661,6 +662,81 @@ GitLab 相关接口目前使用独立的响应格式：
   - `20`: Reporter
   - `30`: Developer
   - `40`: Maintainer
+
+### 5.7 查询注册 GitLab 同步补偿任务列表
+- **URL**: `/api/gitlab/sync/tasks`
+- **Method**: `GET`
+- **Auth**: 需要 `Authorization: Bearer <token>` 且为厂商超级管理员 (`SuperAdminFilter`)
+- **Query Params**:
+  - `status` (string, optional): 过滤状态（`pending` / `succeeded` / `abandoned` / `all`），默认全部
+  - `limit` (int, optional): 返回条数，默认 50，最大 200
+  - `offset` (int, optional): 偏移量，默认 0
+- **Response**:
+  ```json
+  {
+    "code": 0,
+    "msg": "查询成功",
+    "data": {
+      "tasks": [
+        {
+          "id": 1,
+          "userId": 1001,
+          "username": "user1",
+          "email": "user1@example.com",
+          "projectId": 1,
+          "accessLevel": 30,
+          "gitlabUserId": null,
+          "failedStep": "create_user",
+          "status": "pending",
+          "retryCount": 0,
+          "lastError": "GitLab服务不可用...",
+          "lastAttemptAt": "2026-12-01 09:30:00",
+          "createdAt": "2026-12-01 09:30:00",
+          "updatedAt": "2026-12-01 09:30:00"
+        }
+      ],
+      "total": 1,
+      "limit": 50,
+      "offset": 0
+    }
+  }
+  ```
+
+### 5.8 手动触发 GitLab 同步补偿恢复
+- **URL**: `/api/gitlab/sync/recover`
+- **Method**: `POST`
+- **Auth**: 需要 `Authorization: Bearer <token>` 且为厂商超级管理员 (`SuperAdminFilter`)
+- **Body** (可选 JSON，全部字段均可选):
+  ```json
+  {
+    "taskId": 1,
+    "userId": 1001,
+    "limit": 50
+  }
+  ```
+- **Response**:
+  ```json
+  {
+    "code": 0,
+    "msg": "补偿恢复执行完成",
+    "data": {
+      "processed": 1,
+      "succeeded": 1,
+      "failed": 0,
+      "abandoned": 0,
+      "skipped": false,
+      "results": [
+        {
+          "taskId": 1,
+          "userId": 1001,
+          "status": "succeeded",
+          "failedStep": "done",
+          "gitlabUserId": 123
+        }
+      ]
+    }
+  }
+  ```
 
 ---
 

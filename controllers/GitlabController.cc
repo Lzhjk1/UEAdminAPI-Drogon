@@ -9,6 +9,8 @@
 
 #include "GitlabController.h"
 #include "services/GitlabService.h"
+#include "utils/ApiErrorCodes.h"
+#include "utils/HttpResult.h"
 #include "utils/PostParamMap.h"
 #include <models/User.h>
 #include <models/UserGitlabInfo.h>
@@ -20,6 +22,7 @@ using namespace drogon;
 using namespace drogon::orm;
 using namespace drogon_model::UEAdminAPI;
 using namespace UEAdminAPI;
+using namespace UEAdminAPI::utils;
 
 Task<HttpResponsePtr> GitlabController::createUser(HttpRequestPtr req) {
     auto reqJson = req->getJsonObject();
@@ -485,4 +488,72 @@ Task<HttpResponsePtr> GitlabController::inviteToProject(HttpRequestPtr req) {
     resp->setBody("{\"success\": true}");
     resp->setContentTypeCode(CT_APPLICATION_JSON);
     co_return resp;
+}
+
+Task<HttpResponsePtr> GitlabController::listSyncTasks(HttpRequestPtr req) {
+    auto gitlabService = GitlabService::Instance();
+    HttpResult result;
+
+    const std::string status = req->getParameter("status");
+    const std::string limitStr = req->getParameter("limit");
+    const std::string offsetStr = req->getParameter("offset");
+
+    int limit = 50;
+    int offset = 0;
+
+    try {
+        if (!limitStr.empty()) {
+            limit = std::stoi(limitStr);
+        }
+        if (!offsetStr.empty()) {
+            offset = std::stoi(offsetStr);
+        }
+    } catch (const std::exception &) {
+        result.setResult(ApiErrorCode::ApiError_InvalidOperation, "limit 或 offset 参数必须是整数");
+        co_return HttpResponse::newHttpJsonResponse(result.toJson());
+    }
+
+    result = co_await gitlabService->listSyncTasks(status, limit, offset);
+    co_return HttpResponse::newHttpJsonResponse(result.toJson());
+}
+
+Task<HttpResponsePtr> GitlabController::recoverSyncTasks(HttpRequestPtr req) {
+    auto gitlabService = GitlabService::Instance();
+    HttpResult result;
+
+    int32_t taskId = 0;
+    int32_t userId = 0;
+    int limit = 50;
+
+    if (!req->getBody().empty()) {
+        auto reqJson = req->getJsonObject();
+        if (!reqJson) {
+            result.setResult(ApiErrorCode::ApiError_InvalidJsonFormat);
+            co_return HttpResponse::newHttpJsonResponse(result.toJson());
+        }
+
+        PostParamMap paramMap;
+        paramMap.addParam("taskId", false)
+            .addParam("userId", false)
+            .addParam("limit", false);
+        paramMap.readParamsFromJson(*reqJson);
+
+        try {
+            if (paramMap.hasParam("taskId") && !paramMap.getParam("taskId").empty()) {
+                taskId = std::stoi(paramMap.getParam("taskId"));
+            }
+            if (paramMap.hasParam("userId") && !paramMap.getParam("userId").empty()) {
+                userId = std::stoi(paramMap.getParam("userId"));
+            }
+            if (paramMap.hasParam("limit") && !paramMap.getParam("limit").empty()) {
+                limit = std::stoi(paramMap.getParam("limit"));
+            }
+        } catch (const std::exception &) {
+            result.setResult(ApiErrorCode::ApiError_InvalidOperation, "taskId、userId 或 limit 参数必须是整数");
+            co_return HttpResponse::newHttpJsonResponse(result.toJson());
+        }
+    }
+
+    result = co_await gitlabService->recoverSyncTasks(taskId, userId, limit, false);
+    co_return HttpResponse::newHttpJsonResponse(result.toJson());
 }
