@@ -1456,7 +1456,7 @@ bool TeamService::ProvisionPersonalTeam(int userId, const std::string &userName)
         db->execSqlSync(
             "insert into team_subscription (team_id, product, plan, start_date, end_date, status, is_trial) "
             "select $1, p.product, 'trial', (now() at time zone 'Asia/Shanghai')::date, "
-            "       (now() at time zone 'Asia/Shanghai')::date + $2, 1, true "
+            "       (now() at time zone 'Asia/Shanghai')::date + $2::int, 1, true "
             "from (values ('ueaicad'), ('pdms')) as p(product) "
             "where not exists (select 1 from team_subscription where team_id = $1)",
             teamId, trialDays - 1);

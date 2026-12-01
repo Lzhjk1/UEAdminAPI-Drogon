@@ -1010,104 +1010,47 @@ Task<HttpResult> AuthService::ExecuteRegistrationTransaction(
     
     auto _gitlabService = GitlabService::Instance();
     HttpResult result;
-    // 1. 同步创建 GitLab 账号
-    int gitlabUserId = 0;
-    if(!_gitlabService->createUser(preparedUser.getValueOfName(), rawPassword, gitlabEmail, gitlabUserId)){
-        result.setResult(ApiErrorCode::ApiError_GitLabAccountCreationFailure);
-        co_return result;
-    }
-    // 2. 邀请用户加入项目
-    if(!_gitlabService->adminInvitationProject(1, UEAdminAPI::GitlabService::AccessLevels::Developer, gitlabUserId)){
-        // 注意：这里如果失败，理论上也应该回滚删除刚创建的 Gitlab 用户，原代码未处理，这里建议加上
-        _gitlabService->deleteUser(gitlabUserId); 
-        result.setResult(ApiErrorCode::ApiError_GitLabProjectInvitationFailure);
-        co_return result;
-    }
-    // 3. 创建 gitlab impersonation token
-    uint32_t gitImpersonationTokenId = 0;
-    std::string gitlabImpersonationToken = "";
-    if(!_gitlabService->createImpersonationToken(gitlabUserId, gitlabImpersonationToken, gitImpersonationTokenId)){
-        _gitlabService->deleteUser(gitlabUserId);
-        result.setResult(ApiErrorCode::ApiError_GitLabTokenCreationFailure);
-        co_return result;
-    }
-    // 4. 数据库操作准备
+
+    // 1. 数据库插入本地用户
     auto dbClientPtr = drogon::app().getDbClient();
     drogon::orm::Mapper<User> mapperUsers(dbClientPtr);
-    drogon::orm::Mapper<UserGitlabInfo> mapperUserGitlabInfos(dbClientPtr);
-    // 5. 插入用户 (Step 1)
-    bool step1Failed = false;
+
     try {
-        // insertFuture 是阻塞等待结果的 future，原代码使用了 .get()
-        // 既然在协程中，建议使用 co_await mapperUsers.insertFuture(preparedUser); 
-        // 但为了保持你原代码逻辑的一致性，这里保留 .get() 风格或转为 co_await
         mapperUsers.insert(preparedUser);
-    } catch (const drogon::orm::DrogonDbException& e) {
-        LOG_ERROR << "插入用户失败:" << e.base().what();
-        step1Failed = true;
-    }
-    // 6. 插入 Gitlab Info (Step 2)
-    bool step2Failed = false;
-    UserGitlabInfo newUserGitlab;
-    if (!step1Failed) {
-        newUserGitlab = UserGitlabInfo();
-        newUserGitlab.setUserId(preparedUser.getValueOfId());
-        newUserGitlab.setGitId(gitlabUserId);
-        newUserGitlab.setGitlabImpersonationToken(gitlabImpersonationToken);
-        newUserGitlab.setGitlabImpersonationTokenId(gitImpersonationTokenId);
-        
-        try {
-            mapperUserGitlabInfos.insert(newUserGitlab);
-        } catch (const drogon::orm::DrogonDbException& e) {
-            LOG_ERROR << "插入Gitlab信息失败:" << e.base().what();
-            step2Failed = true;
-        }
-    }
-    // 7. 回滚逻辑 (Rollback)
-    if (step1Failed || step2Failed) {
-        // 回滚 Gitlab 用户
-        if (!_gitlabService->deleteUser(gitlabUserId)) {
-            LOG_ERROR << "创建用户失败, 回滚时删除Gitlab用户失败";
-        } else {
-            LOG_ERROR << "创建用户失败, 回滚, 先前创建的Gitlab用户已成功删除";
-        }
-        // 如果是 Step 2 失败，说明 User 已经插进去了，需要把 User 删掉
-        if (!step1Failed && step2Failed) {
-            try {
-                mapperUsers.deleteOne(preparedUser);
-                LOG_ERROR << "创建用户失败, 回滚时删除先前插入的用户数据成功";
-            } catch (...) {
-                LOG_ERROR << "创建用户失败, 回滚时删除先前插入的用户数据失败";
-            }
-        }
+    } catch (const drogon::orm::DrogonDbException &e) {
+        LOG_ERROR << "插入用户失败: " << e.base().what();
         result.setResult(ApiErrorCode::ApiError_UserCreationFailure);
         co_return result;
     }
-    
-    // 8. 开通个人团队（注册者即团队管理员，余额 0，付费期由厂商后台开通）
+
+    // 2. 开通个人团队（注册者即团队管理员，余额 0，付费期由厂商后台开通）
     if (!Services::TeamService::ProvisionPersonalTeam(preparedUser.getValueOfId(),
-                                                      preparedUser.getValueOfName()))
-    {
-        LOG_ERROR << "开通个人团队失败, 回滚用户与 GitLab 账号";
-        if (!_gitlabService->deleteUser(gitlabUserId))
-        {
-            LOG_ERROR << "回滚时删除Gitlab用户失败";
-        }
-        try
-        {
+                                                      preparedUser.getValueOfName())) {
+        LOG_ERROR << "开通个人团队失败, 回滚先前插入的用户数据";
+        try {
             mapperUsers.deleteOne(preparedUser);
-        }
-        catch (...)
-        {
+        } catch (...) {
             LOG_ERROR << "回滚时删除先前插入的用户数据失败";
         }
         result.setResult(ApiErrorCode::ApiError_UserCreationFailure);
         co_return result;
     }
 
+    // 3. 联动 GitLab（建号 + 入项目 + 创建令牌）；失败仅记录到 gitlab_sync_task，不阻塞注册
+    auto syncRes = co_await _gitlabService->provisionUserForRegistration(
+        preparedUser.getValueOfId(),
+        preparedUser.getValueOfName(),
+        rawPassword,
+        gitlabEmail);
+    if (!syncRes.synced) {
+        LOG_WARN << "用户注册成功但 GitLab 同步未完成(userId=" << preparedUser.getValueOfId()
+                 << ", failedStep=" << syncRes.failedStep << "): " << syncRes.error;
+    }
+
     // 成功
     result.setResult(ApiErrorCode::ApiError_Success, "创建用户成功");
     result.jsondata["userId"] = preparedUser.getValueOfId();
+    result.jsondata["gitlabSynced"] = syncRes.synced;
     co_return result;
 }
 

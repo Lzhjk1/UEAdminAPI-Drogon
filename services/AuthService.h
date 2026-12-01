@@ -232,10 +232,10 @@ public:
         eMFAType type);
 
     /**
-     * @brief 核心注册事务处理：Gitlab创建 -> 数据库插入 -> 异常回滚
+     * @brief 核心注册事务处理：数据库插入 -> 开通个人团队 -> 联动 GitLab（失败仅记录补偿表，不阻塞注册）
      * @param preparedUser 已经填充好基础信息（密码哈希、昵称、时间等）的User对象
-     * @param rawPassword 原始密码（用于Gitlab账号创建）
-     * @param gitlabEmail 用于Gitlab注册的邮箱（手机注册和第三方注册时为假邮箱）
+     * @param rawPassword 原始密码（用于GitLab账号创建或加密落入补偿表）
+     * @param gitlabEmail 用于GitLab注册的邮箱（手机注册和第三方注册时为假邮箱）
      * @return HttpResult
      */
     drogon::Task<UEAdminAPI::utils::HttpResult> ExecuteRegistrationTransaction(

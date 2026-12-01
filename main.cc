@@ -164,6 +164,16 @@ int main() {
                 co_await UEAdminAPI::Services::BillService::ReconcileClosedSiblings();
             });
         });
+
+        // 兜底：GitLab 上线后定期按断点恢复注册阶段失败的 GitLab 同步任务
+        const int gitlabRetryInterval = UEAdminAPI::GitlabService::Instance()->getSyncRetryIntervalSec();
+        if (gitlabRetryInterval > 0) {
+            drogon::app().getLoop()->runEvery(static_cast<double>(gitlabRetryInterval), []() {
+                drogon::async_run([]() -> drogon::Task<void> {
+                    co_await UEAdminAPI::GitlabService::Instance()->recoverSyncTasks(0, 0, 50, true);
+                });
+            });
+        }
     });
 
     LOG_DEBUG << "即将启动...";
