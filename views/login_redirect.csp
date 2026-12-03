@@ -28,6 +28,11 @@
             if (target && target.getAttribute('href')) {
                 window.location.href = target.getAttribute('href');
             }
+            // 客户端用 --app=<url> 打开的是独立窗口，脚本有权关闭；普通浏览器标签页
+            // 会忽略 window.close()，这时仍保留下面"可安全关闭此窗口"的提示。
+            setTimeout(function () {
+                try { window.close(); } catch (e) { }
+            }, 1500);
         })();
     </script>
 </body>
