@@ -1,4 +1,4 @@
-﻿#include "UpdateService.h"
+#include "UpdateService.h"
 
 #include <drogon/drogon.h>
 
@@ -27,6 +27,26 @@ namespace UEAdminAPI {
 namespace Services {
 
 namespace {
+
+// 按 UTF-8 码点计数：与客户端「更新说明最多 2000 字」的口径一致
+// （一个汉字 / emoji 都算 1 字）。数据库 notes 列是 text，存 2000 字没问题。
+// 以前这里按字节判 2000，中文实际只能写约 666 字，12.0 的更新说明被截断就是它。
+size_t Utf8CharCount(const std::string &text)
+{
+    size_t count = 0;
+    for (size_t i = 0; i < text.size();)
+    {
+        const unsigned char c = static_cast<unsigned char>(text[i]);
+        size_t step = 1;
+        if ((c & 0x80) == 0x00)      step = 1;
+        else if ((c & 0xE0) == 0xC0) step = 2;
+        else if ((c & 0xF0) == 0xE0) step = 3;
+        else if ((c & 0xF8) == 0xF0) step = 4;
+        i += step;
+        ++count;
+    }
+    return count;
+}
 
 // 把 "11.7.120" 解析成数值数组；非数字段按 0 处理
 std::vector<int> ParseVersion(const std::string &version)
@@ -688,7 +708,7 @@ HttpResult UpdateService::AdminInitUpload(int userId,
         result.setResult(ApiErrorCode::ApiError_InvalidOperation, "版本号包含非法字符");
         return result;
     }
-    if (notes.size() > 2000 || BaseName(fileName).size() > 255)
+    if (Utf8CharCount(notes) > 2000 || BaseName(fileName).size() > 255)
     {
         result.setResult(ApiErrorCode::ApiError_InvalidOperation, "备注或文件名过长");
         return result;
