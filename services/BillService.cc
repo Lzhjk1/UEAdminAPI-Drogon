@@ -224,7 +224,7 @@ bool LookupAddonSku(const std::string &sku, AddonSkuInfo &info)
 {
     if (sku == "credits_500")
     {
-        info.amountCents = 10000;
+        info.amountCents = 5900;
         info.kind = "credits";
         info.amount = 500;
         info.days = 30;
@@ -233,7 +233,7 @@ bool LookupAddonSku(const std::string &sku, AddonSkuInfo &info)
     }
     if (sku == "storage_100gb")
     {
-        info.amountCents = 49900;
+        info.amountCents = 29900;
         info.kind = "storage";
         info.amount = 100;
         info.days = 365;
@@ -242,7 +242,7 @@ bool LookupAddonSku(const std::string &sku, AddonSkuInfo &info)
     }
     if (sku == "storage_500gb")
     {
-        info.amountCents = 199900;
+        info.amountCents = 129900;
         info.kind = "storage";
         info.amount = 500;
         info.days = 365;

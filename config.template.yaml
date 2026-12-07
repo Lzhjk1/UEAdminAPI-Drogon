@@ -78,13 +78,16 @@ custom_config:
     Model: "hy4-flash"
     TimeoutSec: 180                   # 模型单次调用超时（秒）
     MaxTokens: 4096                   # 0 表示不限制
-    # 积分消耗倍率：按模型采购成本配置。经济档 1 积分 = 10 万 tokens；
-    # Pro 档默认 2 倍（1 积分 = 5 万 tokens）。换模型只改倍率，不改套餐积分。
+    # 积分消耗倍率：按模型采购成本配置。1 积分 = 100000 / 倍率 tokens。
+    # 经济档（hy4-flash）1.0：1 积分 = 10 万 tokens；
+    # Pro 档 10.0：1 积分 = 1 万 tokens —— hy4 采购价约为 hy4-flash 的 9~12 倍，
+    # 倍率必须同步放大，否则 Pro 档每单成本远超售价。
+    # deepseek-v4-flash 按闲/忙时段计价（1/4 ~ 2/8 元每百万），取 2.0 覆盖忙时。
     ModelMultipliers:
       hy4-flash: 1.0
-      deepseek-v4-flash: 1.0
-      hy4-pro: 2.0
-      deepseek-v4-pro: 2.0
+      deepseek-v4-flash: 2.0
+      hy4-pro: 10.0
+      deepseek-v4-pro: 10.0
     DefaultModelMultiplier: 1.0
 
   # 云工程：客户端凭预签名 URL 直传/直下存储服务，文件本体不经过业务服务器。

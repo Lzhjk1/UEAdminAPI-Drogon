@@ -186,7 +186,7 @@ AiSettings DefaultAiSettings()
     settings.standard.multiplier = 1.0;
     settings.standard.plans = {"free", "plus", "trial", "legacy"};
     settings.flagship.model = config.model;
-    settings.flagship.multiplier = 2.0;
+    settings.flagship.multiplier = 10.0;
     settings.flagship.plans = {"pro", "max"};
     settings.teamConcurrency = {{"free", 1}, {"trial", 4}, {"plus", 4},
                                 {"pro", 8}, {"max", 16}};

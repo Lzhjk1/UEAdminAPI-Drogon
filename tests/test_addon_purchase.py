@@ -45,7 +45,7 @@ def test_credits_pack_paid_and_granted(seeded_org, logged_client):
     try:
         idem = "addon-" + uuid.uuid4().hex
         order = _create_addon(client, "credits_500", idem)
-        assert order["amountCents"] == 10000
+        assert order["amountCents"] == 5900
         assert order["productCode"] == "credits_500"
         order_no = order["orderNo"]
 
@@ -90,7 +90,7 @@ def test_storage_pack_paid_and_granted(seeded_org, logged_client):
 
     try:
         order = _create_addon(client, "storage_100gb", "addon-" + uuid.uuid4().hex)
-        assert order["amountCents"] == 49900
+        assert order["amountCents"] == 29900
         _mock_paid(client, order["orderNo"])
 
         rows = _psql(

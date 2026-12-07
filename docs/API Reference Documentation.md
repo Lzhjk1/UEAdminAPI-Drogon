@@ -1200,7 +1200,7 @@ GitLab 相关接口目前使用独立的响应格式：
 - **URL**: `/api/bill/addon`
 - **Method**: `POST`，`Authorization: Bearer {token}`；仅团队管理员
 - **Body**: `{ "sku": "credits_500", "channel": 2, "idemKey": "客户端幂等键" }`
-  - `sku`: `credits_500`（¥100 / 500 积分 / 当月有效）、`storage_100gb`（¥499 / 100GB / 365 天）、`storage_500gb`（¥1,999 / 500GB / 365 天）
+  - `sku`: `credits_500`（¥59 / 500 积分 / 当月有效）、`storage_100gb`（¥299 / 100GB / 365 天）、`storage_500gb`（¥1,299 / 500GB / 365 天）
   - `channel`: 1 支付宝 / 2 微信 Native（默认）/ 9 模拟（仅 TestMode）
 - **Response**: `data = { orderNo, amountCents, productCode, productName, teamId, channel, status, qrContent, qrPngBase64, payUrl, qrPngUrl, expireAt }`
 - **结算**: 支付成功后写入 `team_addon`（积分或 GB，带到期时间），**不加余额**；`order_no` 唯一，回调/查单幂等。
