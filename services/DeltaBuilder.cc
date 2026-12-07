@@ -1285,6 +1285,18 @@ void WorkerLoop()
 
 // ---------- 对外接口 ----------
 
+void DeltaBuilder::StartWorker()
+{
+    if (!AutoEnabled())
+    {
+        LOG_INFO << "差量自动生成已关闭（Installer.DeltaAuto=false），不启动工作线程";
+        return;
+    }
+    // call_once 保证只起一个线程；重复调用安全。
+    std::call_once(g_workerOnce, [] { std::thread(WorkerLoop).detach(); });
+    LOG_INFO << "差量工作线程已启动（含启动补偿与重启自愈）";
+}
+
 void DeltaBuilder::EnqueueAutoBuild(int installerId, const std::string &product)
 {
     (void)product;  // 队列只存 installerId，产品由 RunJob 从全量包记录读取

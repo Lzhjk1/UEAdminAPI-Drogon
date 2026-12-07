@@ -13,6 +13,11 @@ namespace Services {
 class DeltaBuilder
 {
 public:
+    // 服务启动时显式拉起差量工作线程（含"已发布但缺差量"的启动补偿）。
+    // 不调用它时，工作线程要等到首次 EnqueueAutoBuild 才会被惰性创建，
+    // 那样启动补偿和重启自愈都不会发生。
+    static void StartWorker();
+
     // 全量包上传完成后触发（异步、串行队列）
     static void EnqueueAutoBuild(int installerId,
                                  const std::string &product = "pdms");

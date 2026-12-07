@@ -17,6 +17,7 @@
 #include "services/SystemService.h"
 #include "services/ActionTokenService.h"
 #include "services/BillService.h"
+#include "services/DeltaBuilder.h"
 #include "utils/TestModeConfig.h"
 #include "utils/PaymentConfig.h"
 
@@ -157,6 +158,10 @@ int main() {
         UEAdminAPI::Services::ActionTokenService::Init(drogon::app().getCustomConfig());
 
         LOG_INFO << "服务初始化完成";
+
+        // 差量包工作线程：必须在服务启动阶段主动拉起，否则要等首次上传才会惰性创建，
+        // 「启动补偿」（扫描已发布但缺差量的版本）与重启自愈都不会发生。
+        UEAdminAPI::Services::DeltaBuilder::StartWorker();
 
         // 兜底：组内已有一笔支付、另一笔刚被关闭的订单，定期向渠道确认是否仍被支付
         drogon::app().getLoop()->runEvery(60.0, []() {
