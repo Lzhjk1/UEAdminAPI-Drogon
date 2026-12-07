@@ -18,6 +18,7 @@
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <set>
 #include <mutex>
 #include <sstream>
 #include <thread>
@@ -338,6 +339,14 @@ std::string LeafName(const std::string &rel)
     return (pos == std::string::npos) ? rel : rel.substr(pos + 1);
 }
 
+// 取相对路径里的第一层目录名（"AutoCAD-2013-Win32\APMenu10.arx" -> "AutoCAD-2013-Win32"）。
+// 没有目录分隔符时返回空串（即根目录文件）。
+std::string DirPart(const std::string &rel)
+{
+    const auto pos = rel.find_last_of('\\');
+    return (pos == std::string::npos) ? std::string() : rel.substr(0, pos);
+}
+
 std::string NowText()
 {
     const std::time_t now = std::time(nullptr);
@@ -496,6 +505,19 @@ bool InForceGroup(const std::string &rel, const std::vector<std::string> &groups
     return false;
 }
 
+// 基线校验样本的选择规则。
+//
+// 背景：客户端 DeltaPrecheck 会逐个校验这些文件，只要有一个"缺失"就判定本地
+// 不是干净基线，直接回落全量包（UpdateChecker.cpp 的 GetFileAttributes 分支）。
+// 而客户是分平台安装的 —— 只装 AutoCAD 2007 的客户，硬盘上根本没有
+// AutoCAD-2013-Win32\APHSCommand10.arx。
+//
+// 旧实现只按文件名匹配、不限目录，于是 20 个样本里 19 个落在平台专属目录
+// （2007/2010/2013/2015 各一份），只装部分平台的客户必然预检失败，
+// 永远拿不到差量包。这里改为按目录分层取样：
+//   1、根目录：APPDMSLogin10.exe 等，所有安装都有
+//   2、CPP-2005-Win32：核心程序目录，所有安装必带，269 个文件
+//   3、最后才用平台专属目录兜底，且每个文件名只取一份
 std::vector<FileEntry> PickBaseFiles(const std::vector<FileEntry> &base)
 {
     static const char *kCandidates[] = {
@@ -503,27 +525,91 @@ std::vector<FileEntry> PickBaseFiles(const std::vector<FileEntry> &base)
         "ThirdPartyLoginReturn10.exe", "APHSCommand10.arx", "APMenu10.arx",
         "APHSCalBridge10.dll", "APDomainFrame10.dll", "APDataBaseDriver10.dll",
         "UEAI Studio.exe", "app.asar", "icudtl.dat", "ffmpeg.dll"};
-    std::vector<FileEntry> picked;
-    for (const auto &entry : base)
+
+    // 目录是否属于平台专属（AutoCAD-xxxx / ZWCAD-xxxx / GstarCAD-xxxx ...）。
+    // 这类目录客户可能整个没装，不能作为基线样本来源。
+    auto isPlatformDir = [](const std::string &dir) -> bool
     {
-        const std::string leaf = LeafName(entry.path);
-        bool hit = false;
+        const std::string lower = Lower(dir);
+        return lower.rfind("autocad-", 0) == 0 || lower.rfind("zwcad-", 0) == 0 ||
+               lower.rfind("gstarcad-", 0) == 0 || lower.rfind("gcad-", 0) == 0;
+    };
+
+    auto candidateName = [&](const std::string &leaf) -> bool
+    {
         const std::string lowerLeaf = Lower(leaf);
         for (const char *candidate : kCandidates)
         {
             if (lowerLeaf == Lower(candidate))
             {
-                hit = true;
-                break;
+                return true;
             }
         }
-        if (hit)
+        return false;
+    };
+
+    std::vector<FileEntry> roots;     // 根目录
+    std::vector<FileEntry> core;      // CPP-2005-Win32 等核心目录
+    std::vector<FileEntry> platform;  // 平台专属目录（兜底）
+    std::set<std::string> platformSeen;  // 平台目录里同名文件只取一份
+
+    // 核心目录里的自有模块（AP*/DllLogin*/UE*）同样是所有安装必带的，
+    // 在候选名单凑不满 20 个时用它们补足，避免退回去用平台专属文件。
+    auto coreModuleLike = [](const std::string &leaf) -> bool
+    {
+        if (leaf.size() < 3)
         {
-            picked.push_back(entry);
+            return false;
+        }
+        std::string lower = Lower(leaf);
+        if (lower.size() < 4 || lower.compare(lower.size() - 4, 4, ".dll") != 0)
+        {
+            return false;
+        }
+        return lower.rfind("ap", 0) == 0 || lower.rfind("dlllogin", 0) == 0 ||
+               lower.rfind("ue", 0) == 0;
+    };
+
+    for (const auto &entry : base)
+    {
+        const std::string leaf = LeafName(entry.path);
+        const std::string dir = DirPart(entry.path);
+        const bool isCandidate = candidateName(leaf);
+        if (!isCandidate && !(dir.empty() ? false : !isPlatformDir(dir) && coreModuleLike(leaf)))
+        {
+            continue;
+        }
+        if (dir.empty())
+        {
+            roots.push_back(entry);
+            continue;
+        }
+        if (isPlatformDir(dir))
+        {
+            if (isCandidate)
+            {
+                const std::string key = Lower(leaf);
+                if (platformSeen.insert(key).second)
+                {
+                    platform.push_back(entry);
+                }
+            }
+            continue;
+        }
+        core.push_back(entry);
+    }
+
+    std::vector<FileEntry> picked;
+    // 先根目录，再核心目录，最后平台目录兜底
+    for (const auto *bucket : {&roots, &core, &platform})
+    {
+        for (const auto &entry : *bucket)
+        {
             if (picked.size() >= 20)
             {
-                break;
+                return picked;
             }
+            picked.push_back(entry);
         }
     }
     return picked;
