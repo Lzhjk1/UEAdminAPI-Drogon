@@ -1073,6 +1073,13 @@ void RunJob(int installerId)
         const std::vector<int> toParts = ParseVersion(target.version);
         std::string makensis;
         makensis += NicePrefix();
+        // 安装树里有 155 个中文文件名（如"CAD支持库说明.txt"、"优易设计.arx"）。
+        // 容器默认 LANG 为空、locale 为 POSIX 时，makensis 处理这些路径会直接段错误
+        // （实测 RC=139，且报错为空，表现为"编译差量安装器失败:"后面什么都没有）。
+        // 强制切到 UTF-8 locale 后可正常编译；C.utf8 在精简镜像里通常自带。
+#ifndef _WIN32
+        makensis += "env LANG=C.utf8 LC_ALL=C.utf8 ";
+#endif
         makensis += Quote(ResolveToolPath(MakensisPath()));
         makensis += " -V2";
         makensis += " " + Quote("-DSETUP_DIR=" + fs::absolute(deltaDir, ec).string());
