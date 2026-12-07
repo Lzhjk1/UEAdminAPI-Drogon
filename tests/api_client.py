@@ -254,6 +254,17 @@ class ApiClient:
         return self._raw_request("GET", f"/api/third/{platform}",
                                  params={"code": code, "state": state})
 
+    def third_login_check_raw(self, platform: str, code: str, verify_code: str,
+                              only_check: bool = True):
+        """扫码登录的轮询接口（客户端每 2 秒调一次，只查询不确认登录）。
+
+        返回原始 Response：该接口用业务 code 区分「还没扫码(-507)」「服务端处理中(-508)」
+        「码已失效(-401/-505)」，测试要断言具体错误码，不能让 _request 把非 0 当异常抛掉。
+        """
+        body = {"platform": platform, "code": code, "verifyCode": verify_code,
+                "onlyCheck": only_check}
+        return self._raw_request("POST", "/api/third/login/check", json_body=body)
+
     def device_login_done_page(self):
         """登录完成页（客户端 loopback 收到通知后再跳到这里展示）。"""
         return self._raw_request("GET", "/login/done")

@@ -139,9 +139,12 @@ ThirdPartyLoginValue::ThirdPartyLoginValue(const std::string& code, const std::s
     : code(code), verifyCode(verifyCode), expireTime(expireTime) {
 }
 
+// 未扫码阶段的有效期: 首次登录要在 QQ/微信授权页上登录、选号、点授权, 2 分钟经常不够;
+// 记录一旦被 clearExpired 清掉, 回调就找不到 state, 客户端只会在轮询里拿到失败并提示"码已失效"。
+// 取 10 分钟, 与第三方授权页的常见停留时长对齐。
 ThirdPartyLoginValue::ThirdPartyLoginValue(const std::string& code, const std::string& verifyCode)
     : code(code), verifyCode(verifyCode), 
-      expireTime(std::chrono::system_clock::now() + std::chrono::minutes(2)) {
+      expireTime(std::chrono::system_clock::now() + std::chrono::minutes(10)) {
 }
 
 // ThirdPartyLoginPlatformBase 实现
@@ -229,7 +232,11 @@ drogon::Task<bool> ThirdPartyLoginPlatformBase::verifyTheCode(const std::string&
         co_return false;
     }
 
-    co_return value->verifyCode == verifyCode && !value->authorizationCode.empty() && !value->consumed;
+    // 这里只判断"这张码本身是否还有效"(存在、未过期、verifyCode 对得上、未被消费)。
+    // 不能把"第三方授权码已回填"也算进来: 用户刚点登录、还没在页面上完成扫码时
+    // authorizationCode 必然是空的, 一并判失败就会把正常等待中的轮询报成 -401 验证失败,
+    // 客户端据此立刻弹出"登录码已失效"。未回填的情况由 VerifyLogin 依次返回 -507/-508。
+    co_return value->verifyCode == verifyCode && !value->consumed;
 }
 
 drogon::Task<std::shared_ptr<ThirdPartyLoginValue>> ThirdPartyLoginPlatformBase::createNewThirdLoginValue() {
@@ -591,8 +598,8 @@ drogon::Task<bool> ThirdPartyLoginPlatform_QQ::callBack(const std::string& code,
     
     {
         std::lock_guard<std::recursive_mutex> valueLock(targetValue->mutex);
-        // loginvalue续期(本来为2分钟有效期), 后续确认登录用
-        targetValue->expireTime = std::chrono::system_clock::now() + std::chrono::minutes(5);
+        // loginvalue续期: 扫码完成后还要等客户端来确认登录, 与初始有效期统一给 10 分钟
+        targetValue->expireTime = std::chrono::system_clock::now() + std::chrono::minutes(10);
         targetValue->ready = true;
     }
     
@@ -1159,6 +1166,21 @@ Task<HttpResult> ThirdPartyLoginService::BindAccount(int userId, const std::stri
         result.setResult(ApiErrorCode::ApiError_InvalidVerifyCode);
         co_return result;
     }
+    // verifyTheCode 现在只校验码本身(不再要求第三方授权码已回填, 那是"还在等扫码"的正常状态),
+    // 而绑定必须拿到真实的 accessToken, 所以这里单独判断一次: 没回填就按"尚未登录"返回 -507,
+    // 与 VerifyLogin 的语义保持一致, 不能让空 token 的绑定落到库里。
+    {
+        auto valueForBind = co_await thirdPartyPlatform->getLoginValue(code);
+        if (!valueForBind) {
+            result.setResult(ApiErrorCode::ApiError_LoginValueNotFound);
+            co_return result;
+        }
+        std::lock_guard<std::recursive_mutex> valueLock(valueForBind->mutex);
+        if (valueForBind->authorizationCode.empty()) {
+            result.setResult(ApiErrorCode::ApiError_CodeNotLoggedIn, "该code尚未登录, 验证失败");
+            co_return result;
+        }
+    }
     auto thirdPartyInfos = targetUser.getThird_party_platforms(dbClientPtr);
     auto targetInfos = std::find_if(thirdPartyInfos.begin(), thirdPartyInfos.end(), [thirdPartyPlatform](const std::pair<ThirdPartyPlatforms, UserThirdPartyInfo> &info){
         return info.first.getValueOfPlatformName() == ThirdPartyPlatformToString(thirdPartyPlatform->getPlatform());
@@ -1298,6 +1320,11 @@ drogon::Task<UEAdminAPI::utils::HttpResult> ThirdPartyLoginService::CreateUserFr
 
     // 检查第三方登陆是否已经完成
     result = co_await VerifyLogin(platform, code, verifyCode, true);
+    // 未完成时必须先返回: 这时 jsondata 里根本没有 allready_bind, 取自空 Json 会得到 false,
+    // 于是拿着空 openId 继续建号, 既污染用户表, 也把 -507(还没扫码完成) 吞成了建号失败。
+    if (result.code != 0) {
+        co_return result;
+    }
 
     // 检查第三方是否已经绑定账号
     if (result.jsondata["allready_bind"].asBool()) {

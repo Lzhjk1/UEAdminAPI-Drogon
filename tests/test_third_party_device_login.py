@@ -67,6 +67,28 @@ def test_authorization_url_unsupported_platform(client):
     assert ei.value.code == -501
 
 
+def test_login_check_before_scan_reports_pending(client):
+    """还没扫码时轮询必须回 -507(尚未登录), 不能是 -401(验证失败)。
+
+    客户端(ObjectPRX DllLogin 的 pollQQLoginState/pollWXLoginState)只把 -401/-505
+    当作"这张码已失效"并立刻弹窗。服务端早期把"第三方授权码还没回填"也算验证失败,
+    于是用户点完 QQ 登录 2 秒后就看到「登录码已失效」——第一次登录几乎必现。
+    这条锁住"未扫码"和"码作废"必须是两个错误码。
+    """
+    data = client.third_authorization_url("qq")["data"]
+    resp = client.third_login_check_raw("qq", data["code"], data["verifyCode"])
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["code"] == -507, f"未扫码应返回 -507 尚未登录, 实际: {body}"
+
+
+def test_login_check_unknown_code_is_invalid_verify_code(client):
+    """码不存在/已过期时仍是 -401, 客户端据此判死才是正确行为。"""
+    resp = client.third_login_check_raw("qq", "9999999999", "123456")
+    body = resp.json()
+    assert body["code"] == -401, f"不存在的码应为 -401 验证失败, 实际: {body}"
+
+
 def test_callback_links_device_session(client):
     """回调必须能取到设备 state, 从而进入设备会话分支 (那一针的回归测试)。
 
