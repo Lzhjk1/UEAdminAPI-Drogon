@@ -802,10 +802,29 @@ bool PickBaseInstaller(const std::shared_ptr<drogon::orm::DbClient> &db,
 bool DeltaExists(const std::shared_ptr<drogon::orm::DbClient> &db, const std::string &fromVersion,
                  const std::string &toVersion, const std::string &product)
 {
+    // 只有"记录存在且文件确实在盘上"才算已生成。
+    // 旧实现只看记录是否存在，导致一条失败残留的草稿记录会永久挡住重试，
+    // 表现为"差量包一直生不出来，但任务提示已存在"。
     auto rows = db->execSqlSync(
-        "select 1 from update_delta where product = $3 and from_version = $1 and to_version = $2",
+        "select coalesce(file_path, '') as file_path from update_delta "
+        "where product = $3 and from_version = $1 and to_version = $2 "
+        "order by id desc limit 1",
         fromVersion, toVersion, product);
-    return !rows.empty();
+    if (rows.empty())
+    {
+        return false;
+    }
+    const std::string filePath = rows[0]["file_path"].as<std::string>();
+    if (filePath.empty())
+    {
+        return false;
+    }
+    std::error_code ec;
+    if (!fs::exists(filePath, ec) || ec)
+    {
+        return false;
+    }
+    return true;
 }
 
 std::string ResolveToolPath(const std::string &configured)
@@ -1176,10 +1195,72 @@ void ResetInterruptedJobs()
     }
 }
 
+// 服务启动后的补偿：已发布的全量版本如果还没有可用的差量包，自动排队补生成。
+// 这样即使上传时入队失败、任务被重启打断、或人工只发了全量包，
+// 差量链路也能自己补齐，不依赖管理页点按钮。
+// 失败重试上限：同一 基线→目标 组合失败 3 次后不再自动重试，
+// 避免坏包（例如基线文件缺失）把队列刷爆；此时仍需人工介入。
+void RequeueMissingDeltas()
+{
+    try
+    {
+        auto db = drogon::app().getDbClient();
+        auto rows = db->execSqlSync(
+            "select v.id, v.version, coalesce(v.product, 'pdms') as product, "
+            "       (select count(*) from update_delta_job j "
+            "         where j.product = v.product and j.to_version = v.version "
+            "           and j.status = 3 "
+            "           and j.updated_at > now() - interval '24 hours') as failed_count "
+            "from installer_version v "
+            "where v.status = 1 "
+            "  and coalesce(v.file_path, '') <> '' "
+            "  and not exists ("
+            "    select 1 from update_delta d "
+            "     where d.product = v.product and d.to_version = v.version "
+            "       and d.origin = 'auto' and d.status = 1) "
+            "  and not exists ("
+            "    select 1 from update_delta_job j "
+            "     where j.product = v.product and j.to_version = v.version "
+            "       and j.status in (0, 1)) "
+            "order by v.id desc limit 10");
+
+        for (const auto &row : rows)
+        {
+            const int installerId = row["id"].as<int>();
+            const std::string version = row["version"].as<std::string>();
+            const std::string product = row["product"].as<std::string>();
+            const int failedCount = row["failed_count"].as<int>();
+            if (failedCount >= 3)
+            {
+                LOG_WARN << "启动补偿：版本 " << version << " 的差量生成已失败 "
+                         << failedCount << " 次，跳过自动重试（需人工排查） product=" << product;
+                continue;
+            }
+            LOG_INFO << "启动补偿：已发布版本缺少可用差量包，自动排队生成 "
+                     << version << " product=" << product
+                     << " 历史失败次数=" << failedCount;
+            // 直接入队：此刻 worker 线程正在启动补偿阶段，
+            // 不能走 EnqueueAutoBuild 里的 call_once 再拉起一个 worker。
+            {
+                std::lock_guard<std::mutex> lock(g_queueMutex);
+                g_queue.push_back(installerId);
+            }
+            g_queueCv.notify_one();
+        }
+    }
+    catch (const std::exception &e)
+    {
+        LOG_WARN << "启动补偿差量任务失败: " << e.what();
+    }
+}
+
 void WorkerLoop()
 {
     ResetInterruptedJobs();
     CleanupStaleWorkDirs();
+    // 启动补偿必须在重置中断任务之后：先把卡住的任务标记失败，
+    // 再判断"哪些已发布版本还缺差量"，避免把刚被打断的任务又当成进行中而跳过。
+    RequeueMissingDeltas();
     while (true)
     {
         int installerId = 0;
@@ -1245,15 +1326,22 @@ void DeltaBuilder::PublishAutoDelta(const std::string &toVersion, const std::str
             toVersion, product);
 
         auto existRows = db->execSqlSync(
-            "select 1 from update_delta where product = $2 and to_version = $1 limit 1", toVersion, product);
+            "select 1 from update_delta where product = $2 and to_version = $1 and origin = 'auto' "
+            "and status = 1 limit 1",
+            toVersion, product);
         if (existRows.empty() && !hasActive)
         {
+            // 没有已发布差量且没有在跑的任务：重新排队生成。
+            // 若上次任务失败（如临时盘不足、工具缺失），这里给一次自动重试机会，
+            // 不必等人去管理页点「重新生成」。
             auto idRows = db->execSqlSync(
                 "select id from installer_version where product = $2 and version = $1 "
                 "order by id desc limit 1",
                 toVersion, product);
             if (!idRows.empty())
             {
+                LOG_INFO << "发布时缺少可用差量包，自动排队生成: " << toVersion
+                         << " product=" << product;
                 EnqueueAutoBuild(idRows[0]["id"].as<int>(), product);
             }
         }
