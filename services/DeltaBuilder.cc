@@ -1170,6 +1170,8 @@ void RunJob(int installerId)
         makensis += " -V2";
         makensis += " " + Quote("-DSETUP_DIR=" + fs::absolute(deltaDir, ec).string());
         makensis += " -DDELTA_MODE";
+        // 让 NSI 走正斜杠路径分支：容器里 makensis 在 Linux 下不认反斜杠
+        makensis += " -DLINUX_BUILD";
         makensis += " " + Quote("-DDELTA_FROM_VERSION=" + base.version);
         makensis += " " + Quote("-DDELTA_INCLUDE=" + nshPath.string());
         makensis += " " + Quote("-DPRODUCT_SOURCE_DIR_ROOT=" + targetRoot.string());
