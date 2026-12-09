@@ -26,6 +26,9 @@ public:
                   "AuthFilter", "VendorConsoleFilter");
     ADD_METHOD_TO(AiController::adminDeleteUpstream, "/api/admin/ai/upstreams/delete", Post,
                   "AuthFilter", "VendorConsoleFilter");
+    // 读取上游模型广场的 model id，供管理端下拉选用而不是手抄。
+    ADD_METHOD_TO(AiController::adminUpstreamModels, "/api/admin/ai/upstreams/models", Post,
+                  "AuthFilter", "VendorConsoleFilter");
     ADD_METHOD_TO(AiController::adminTeams, "/api/admin/ai/teams", Get,
                   "AuthFilter", "VendorConsoleFilter");
     ADD_METHOD_TO(AiController::adminBindByok, "/api/admin/ai/teams/byok", Post,
@@ -45,6 +48,7 @@ public:
     Task<HttpResponsePtr> adminUpstreams(HttpRequestPtr req);
     Task<HttpResponsePtr> adminSaveUpstream(HttpRequestPtr req);
     Task<HttpResponsePtr> adminDeleteUpstream(HttpRequestPtr req);
+    Task<HttpResponsePtr> adminUpstreamModels(HttpRequestPtr req);
     Task<HttpResponsePtr> adminTeams(HttpRequestPtr req);
     Task<HttpResponsePtr> adminBindByok(HttpRequestPtr req);
     Task<HttpResponsePtr> adminRemoveByok(HttpRequestPtr req);

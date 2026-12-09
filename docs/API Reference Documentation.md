@@ -1572,6 +1572,20 @@ GitLab 相关接口目前使用独立的响应格式：
 
 **腾讯云 Token Plan 接入**：购买套餐 → 在 TokenHub 控制台生成 `sk-tp-` Key → 填入 `BaseUrl=https://tokenhub.tencentmaas.com/plan/v3`、`ApiKey`、套餐内模型 id。配置后可运行 `python tools/ai_smoke.py --tools` 做一次最小联调，确认地址/Key/模型/Function Calling 均可用；自检不经过账号与数据库。厂商套餐额度不足或限流时，`/api/ai/chat` 返回 `-908` 并透传渠道错误信息；本系统的团队月度额度用尽返回 `-914`。
 
+**腾讯云 TokenHub 按量付费接入**：在控制台开通按量付费 → 创建 API Key（与套餐 Key `sk-tp-` 不同）→ 上游类型选 `payg`，`BaseUrl=https://tokenhub.tencentmaas.com/v1`。按量按 token 后付费、每小时结算，`monthly_budget` 留 0 表示不限额。
+
+**自动读取上游模型 ID**：管理端「AI 服务 → 上游与 Key → 添加上游」里点「读取模型列表」，服务端会按 `BaseUrl` 拼出兄弟端点 `GET <BaseUrl>/models` 拉取 model id，前端以候选下拉展示，选中即填入标准/旗舰模型；也保留手填。实现要点：
+
+| 情况 | 行为 |
+|---|---|
+| 上游返回 OpenAI 兼容 `{data:[{id}]}` / 裸数组 / `{models:[...]}` | 返回 `items[{id, ownedBy, displayName}]` |
+| HTTP 401 / 403 | `-908`，提示 Key 无效或无权限 |
+| HTTP 404 / 405 / 501 | `-908`，提示该上游不开放 `/models`，请按控制台手填 |
+| 返回成功但列表为空 | `-908`，提示在控制台确认该 Key 可访问的模型 |
+| 缺 `baseUrl` / `apiKey` | `-102`（缺少必要参数） |
+
+接口：`POST /api/admin/ai/upstreams/models`（`AuthFilter` + `VendorConsoleFilter`）。请求体 `{baseUrl, apiKey}` 可直接测试未保存的配置；或给 `{id}` 复用库里已存的地址与 Key（Key 在服务端解密，不下发客户端）。
+
 **请求**：
 
 ```json

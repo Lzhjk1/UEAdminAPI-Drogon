@@ -1676,6 +1676,231 @@ Task<HttpResponsePtr> AiController::adminDeleteUpstream(HttpRequestPtr req)
     co_return JsonResponse(result);
 }
 
+// 读取上游模型广场的 model id 列表，供管理端下拉选用。
+// 上游若不是 OpenAI 兼容的 /models（例如 TokenHub 只读控制台），
+// 这里返回明确的失败原因，管理端仍可手填，不回退成沉默的空列表。
+Task<HttpResponsePtr> AiController::adminUpstreamModels(HttpRequestPtr req)
+{
+    HttpResult result;
+    auto body = req->getJsonObject();
+    if (!body)
+    {
+        result.setResult(ApiError_InvalidJsonFormat);
+        co_return JsonResponse(result);
+    }
+
+    // 三种来源：临时填写的地址 + Key（先试后存），或库里已保存的上游 id。
+    std::string baseUrl = body->get("baseUrl", "").asString();
+    std::string apiKey = body->get("apiKey", "").asString();
+    const int upstreamId = body->get("id", 0).asInt();
+
+    auto db = drogon::app().getDbClient();
+    if (db && upstreamId > 0 && (apiKey.empty() || baseUrl.empty()))
+    {
+        try
+        {
+            auto rows = db->execSqlSync(
+                "select base_url, api_key_enc from ai_upstream where id = $1::bigint",
+                static_cast<long long>(upstreamId));
+            if (!rows.empty())
+            {
+                if (baseUrl.empty())
+                {
+                    baseUrl = rows[0]["base_url"].as<std::string>();
+                }
+                if (apiKey.empty())
+                {
+                    const std::string stored = rows[0]["api_key_enc"].as<std::string>();
+                    std::string secret;
+                    std::string secretError;
+                    if (IsEncryptedAiKey(stored))
+                    {
+                        if (!LoadAiSecret(secret, secretError) ||
+                            !DecryptAiKey(stored, secret, apiKey))
+                        {
+                            result.setResult(ApiError_InvalidOperation,
+                                             "上游 Key 无法解密，请重新填写");
+                            co_return JsonResponse(result);
+                        }
+                    }
+                    else
+                    {
+                        apiKey = stored;
+                    }
+                }
+            }
+        }
+        catch (const drogon::orm::DrogonDbException &e)
+        {
+            LOG_ERROR << "读取上游配置失败: " << e.base().what();
+            result.setResult(ApiError_DatabaseError);
+            co_return JsonResponse(result);
+        }
+    }
+
+    if (baseUrl.empty() || !ValidBaseUrl(baseUrl))
+    {
+        result.setResult(ApiError_MissingRequiredArgs, "请先填写 http(s) 地址");
+        co_return JsonResponse(result);
+    }
+    if (apiKey.empty())
+    {
+        result.setResult(ApiError_MissingRequiredArgs, "请先填写 API Key");
+        co_return JsonResponse(result);
+    }
+
+    // /chat/completions 的兄弟端点就是 /models：去掉尾部路径拼回去。
+    std::string path;
+    auto client = ClientFor(baseUrl, path);
+    std::string modelsPath = path;
+    const std::string suffix = "/chat/completions";
+    if (modelsPath.size() >= suffix.size() &&
+        modelsPath.compare(modelsPath.size() - suffix.size(), suffix.size(), suffix) == 0)
+    {
+        modelsPath.erase(modelsPath.size() - suffix.size());
+    }
+    modelsPath += "/models";
+
+    auto upstreamReq = HttpRequest::newHttpRequest();
+    upstreamReq->setMethod(Get);
+    upstreamReq->setPath(modelsPath);
+    upstreamReq->addHeader("Authorization", "Bearer " + apiKey);
+    upstreamReq->addHeader("Accept", "application/json");
+
+    // 展示给管理端的完整地址：host 部分 + 刚才请求的 path（modelsPath 已含版本前缀）。
+    std::string endpoint;
+    {
+        const auto schemeEnd = baseUrl.find("://");
+        const size_t hostStart = schemeEnd == std::string::npos ? 0 : schemeEnd + 3;
+        const auto slashAfterHost = baseUrl.find('/', hostStart);
+        endpoint = (slashAfterHost == std::string::npos
+                        ? baseUrl
+                        : baseUrl.substr(0, slashAfterHost)) +
+                   modelsPath;
+    }
+
+    HttpResponsePtr response;
+    try
+    {
+        response = co_await client->sendRequestCoro(upstreamReq, 20.0);
+    }
+    catch (const std::exception &e)
+    {
+        result.setResult(ApiError_AiProviderError,
+                         "读取模型列表失败：" + std::string(e.what()));
+        co_return JsonResponse(result);
+    }
+    if (!response)
+    {
+        result.setResult(ApiError_AiProviderError, "读取模型列表失败：上游没有返回结果");
+        co_return JsonResponse(result);
+    }
+
+    const int status = response->statusCode();
+    Json::Value payload;
+    if (!ParseJson(response->body(), payload))
+    {
+        // 上游不提供 /models 是常见情况，如实说明而不是返回空列表。
+        result.setResult(ApiError_AiProviderError,
+                         "该上游没有可读的模型列表（HTTP " + std::to_string(status) +
+                             "），请按控制台模型广场手填模型 ID");
+        co_return JsonResponse(result);
+    }
+    if (status == 401 || status == 403)
+    {
+        result.setResult(ApiError_AiProviderError,
+                         "API Key 无效或无权限读取模型列表（HTTP " +
+                             std::to_string(status) + "）");
+        co_return JsonResponse(result);
+    }
+    if (status == 404 || status == 405 || status == 501)
+    {
+        // 不少厂商只开放 /chat/completions，不开放 /models。
+        // 这里必须是可执行提示，不能只把上游的 "not found" 原样透传给用户。
+        result.setResult(ApiError_AiProviderError,
+                         "该上游没有可读的模型列表（HTTP " + std::to_string(status) +
+                             "），请按控制台模型广场手填模型 ID");
+        co_return JsonResponse(result);
+    }
+    if (status < 200 || status >= 300)
+    {
+        const std::string message = ProviderMessage(payload);
+        result.setResult(ApiError_AiProviderError,
+                         message.empty()
+                             ? "读取模型列表失败（HTTP " + std::to_string(status) + "）"
+                             : message);
+        co_return JsonResponse(result);
+    }
+
+    // OpenAI 兼容：{data:[{id:...}]}；也兼容直接给数组或 {models:[...]}。
+    const Json::Value *list = nullptr;
+    if (payload.isArray())
+    {
+        list = &payload;
+    }
+    else if (payload.isMember("data") && payload["data"].isArray())
+    {
+        list = &payload["data"];
+    }
+    else if (payload.isMember("models") && payload["models"].isArray())
+    {
+        list = &payload["models"];
+    }
+
+    Json::Value items(Json::arrayValue);
+    if (list)
+    {
+        for (const auto &entry : *list)
+        {
+            std::string id;
+            if (entry.isString())
+            {
+                id = entry.asString();
+            }
+            else if (entry.isObject())
+            {
+                if (entry.isMember("id") && entry["id"].isString())
+                {
+                    id = entry["id"].asString();
+                }
+                else if (entry.isMember("name") && entry["name"].isString())
+                {
+                    id = entry["name"].asString();
+                }
+            }
+            if (id.empty())
+            {
+                continue;
+            }
+            Json::Value item;
+            item["id"] = id;
+            if (entry.isObject())
+            {
+                if (entry.isMember("owned_by") && entry["owned_by"].isString())
+                {
+                    item["ownedBy"] = entry["owned_by"].asString();
+                }
+                if (entry.isMember("display_name") && entry["display_name"].isString())
+                {
+                    item["displayName"] = entry["display_name"].asString();
+                }
+            }
+            items.append(item);
+        }
+    }
+    if (items.empty())
+    {
+        result.setResult(ApiError_AiProviderError,
+                         "上游返回的模型列表为空，请在控制台确认该 Key 可访问的模型");
+        co_return JsonResponse(result);
+    }
+
+    result.jsondata["items"] = items;
+    result.jsondata["endpoint"] = endpoint;
+    result.setResult(ApiError_Success);
+    co_return JsonResponse(result);
+}
+
 Task<HttpResponsePtr> AiController::adminTeams(HttpRequestPtr req)
 {
     HttpResult result;

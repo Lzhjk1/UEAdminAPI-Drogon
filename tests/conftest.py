@@ -38,7 +38,13 @@ def client(base_url) -> ApiClient:
 
 @pytest.fixture(scope="session", autouse=True)
 def testmode_enabled(client: ApiClient, test_domain: str):
-    """session 级闸门: 验证服务可达且 TestMode 已开启, 否则全部用例无意义"""
+    """session 级闸门: 验证服务可达且 TestMode 已开启, 否则全部用例无意义
+
+    自带临时后端的用例（如 test_ai_upstream_models.py）不依赖 TestMode，
+    可用 UEADMINAPI_SKIP_TESTMODE_GATE=1 跳过这道闸门。
+    """
+    if os.environ.get("UEADMINAPI_SKIP_TESTMODE_GATE") in ("1", "true", "yes"):
+        return
     try:
         body = client.ping()
         assert body.get("code") == 0, "服务 ping 不可达"
