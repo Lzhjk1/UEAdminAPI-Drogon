@@ -2624,5 +2624,580 @@ HttpResult TeamService::RenameTeam(int operatorUserId, const std::string &name)
     return result;
 }
 
+// ---------------------------------------------------------------- 在线开票申请
+//
+// 原来客户端只在本地生成一张申请单让客户自己发邮件，服务端没有任何记录：
+// 客户看不到进度，财务也拿不到待办清单。这里把申请落库，形成
+// 「客户提交 → 厂商开票 / 驳回 → 客户查状态」的闭环。
+// 发票本身由财务系统开具，本模块只做受理与进度记录，发票号与下载地址由厂商侧人工回填。
+
+namespace {
+
+// 空白裁剪复用文件前面的 TrimText，这里只补开票专用的几个小工具。
+
+std::string LowerAscii(const std::string &text)
+{
+    std::string out = text;
+    for (char &c : out)
+    {
+        if (c >= 'A' && c <= 'Z')
+        {
+            c = static_cast<char>(c - 'A' + 'a');
+        }
+    }
+    return out;
+}
+
+std::string ReadText(const Json::Value &json, const char *key)
+{
+    if (!json.isMember(key))
+    {
+        return "";
+    }
+    const Json::Value &value = json[key];
+    if (value.isString())
+    {
+        return TrimText(value.asString());
+    }
+    if (value.isNumeric())
+    {
+        return std::to_string(static_cast<long long>(value.asDouble()));
+    }
+    return "";
+}
+
+std::string InvoiceStatusText(int status)
+{
+    switch (status)
+    {
+        case 1:
+            return "待开票";
+        case 2:
+            return "已开票";
+        case 3:
+            return "已驳回";
+        case 4:
+            return "已取消";
+        default:
+            return "未知";
+    }
+}
+
+// 客户端传的是元（可带小数），库里按分存，跟支付订单同一口径，避免对账时两套单位。
+long long YuanToCents(const Json::Value &json, const char *key)
+{
+    if (!json.isMember(key))
+    {
+        return 0;
+    }
+    const Json::Value &value = json[key];
+    double yuan = 0.0;
+    if (value.isNumeric())
+    {
+        yuan = value.asDouble();
+    }
+    else if (value.isString())
+    {
+        try
+        {
+            yuan = std::stod(value.asString());
+        }
+        catch (const std::exception &)
+        {
+            return 0;
+        }
+    }
+    if (!(yuan > 0.0))
+    {
+        return 0;
+    }
+    return static_cast<long long>(yuan * 100.0 + 0.5);
+}
+
+// 订单号只允许安全字符，直接拼成 text[] 字面量；不合法的一律丢弃，
+// 既防止字符串注入，也防止客户端把一段说明文字塞进订单号数组。
+std::string BuildTextArrayLiteral(const std::vector<std::string> &values)
+{
+    std::string literal = "{";
+    bool first = true;
+    for (const auto &value : values)
+    {
+        bool safe = !value.empty() && value.size() <= 64;
+        for (char c : value)
+        {
+            const bool ok = (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') ||
+                            (c >= 'a' && c <= 'z') || c == '_' || c == '-' || c == '.';
+            if (!ok)
+            {
+                safe = false;
+                break;
+            }
+        }
+        if (!safe)
+        {
+            continue;
+        }
+        if (!first)
+        {
+            literal += ",";
+        }
+        literal += value;
+        first = false;
+    }
+    literal += "}";
+    return literal;
+}
+
+// 客户侧团队：管理员所在的启用团队。开票要走对公信息，只认团队管理员。
+int ResolveAdminTeamId(const std::shared_ptr<drogon::orm::DbClient> &db, int userId)
+{
+    auto rows = db->execSqlSync(
+        "select t.id from team_member tm "
+        "join team t on t.id = tm.team_id "
+        "join role r on r.id = tm.role_id "
+        "where tm.user_id = $1 and tm.status = 1 and t.status = 1 "
+        "  and r.code = 'team_admin' order by t.id limit 1",
+        userId);
+    return rows.empty() ? 0 : rows[0]["id"].as<int>();
+}
+
+Json::Value InvoiceRowToJson(const drogon::orm::Row &r)
+{
+    Json::Value item;
+    item["id"] = static_cast<Json::Int64>(r["id"].as<long long>());
+    item["teamId"] = r["team_id"].as<int>();
+    if (!r["team_name"].isNull())
+    {
+        item["teamName"] = r["team_name"].as<std::string>();
+    }
+    item["invoiceType"] = r["invoice_type"].as<std::string>();
+    item["title"] = r["title"].as<std::string>();
+    item["taxNo"] = r["tax_no"].as<std::string>();
+    item["content"] = r["content"].as<std::string>();
+    const int64_t cents = r["amount_cents"].as<int64_t>();
+    item["amountCents"] = static_cast<Json::Int64>(cents);
+    item["amountYuan"] = static_cast<double>(cents) / 100.0;
+    item["email"] = r["email"].as<std::string>();
+    item["address"] = r["address"].as<std::string>();
+    item["phone"] = r["phone"].as<std::string>();
+    item["bank"] = r["bank"].as<std::string>();
+    item["bankAccount"] = r["bank_account"].as<std::string>();
+    item["remark"] = r["remark"].as<std::string>();
+    const int status = r["status"].as<int>();
+    item["status"] = status;
+    item["statusText"] = InvoiceStatusText(status);
+    item["invoiceNo"] = r["invoice_no"].as<std::string>();
+    item["invoiceUrl"] = r["invoice_url"].as<std::string>();
+    item["rejectReason"] = r["reject_reason"].as<std::string>();
+    item["createdAt"] = r["created_at"].isNull() ? "" : r["created_at"].as<std::string>();
+    item["handledAt"] = r["handled_at"].isNull() ? "" : r["handled_at"].as<std::string>();
+    return item;
+}
+
+// 客户侧与厂商侧共用的取数列表；team_name 让厂商一眼看出是哪个客户。
+const char *kInvoiceSelectColumns =
+    "i.id, i.team_id, t.name as team_name, i.invoice_type, i.title, i.tax_no, i.content, "
+    "i.amount_cents, i.email, i.address, i.phone, i.bank, i.bank_account, i.remark, "
+    "i.status::int as status, i.invoice_no, i.invoice_url, i.reject_reason, "
+    "to_char(i.created_at AT TIME ZONE 'Asia/Shanghai', 'YYYY-MM-DD HH24:MI:SS') as created_at, "
+    "to_char(i.handled_at AT TIME ZONE 'Asia/Shanghai', 'YYYY-MM-DD HH24:MI:SS') as handled_at ";
+
+} // namespace
+
+HttpResult TeamService::ApplyInvoice(int userId, const Json::Value &payload)
+{
+    HttpResult result;
+
+    const std::string rawType = LowerAscii(ReadText(payload, "invoiceType"));
+    const std::string type = rawType.empty() ? "normal" : rawType;
+    if (type != "normal" && type != "special")
+    {
+        result.setResult(ApiErrorCode::ApiError_InvalidOperation,
+                         "发票类型只能是普通发票或专用发票");
+        return result;
+    }
+
+    const std::string title = ReadText(payload, "title");
+    if (title.empty())
+    {
+        result.setResult(ApiErrorCode::ApiError_InvalidOperation, "请填写单位名称（发票抬头）");
+        return result;
+    }
+    const std::string taxNo = ReadText(payload, "taxNo");
+    if (taxNo.empty())
+    {
+        result.setResult(ApiErrorCode::ApiError_InvalidOperation, "请填写纳税人识别号");
+        return result;
+    }
+
+    std::string content = ReadText(payload, "content");
+    if (content.empty())
+    {
+        content = "软件订阅服务费";
+    }
+
+    const long long amountCents = YuanToCents(payload, "amountYuan");
+    if (amountCents <= 0)
+    {
+        result.setResult(ApiErrorCode::ApiError_InvalidOperation, "请填写正确的开票金额");
+        return result;
+    }
+    // 防呆上限：单张 500 万元。超过只可能是填错或绕过前端，拆成多张更合理。
+    if (amountCents > 500000000LL)
+    {
+        result.setResult(ApiErrorCode::ApiError_InvalidOperation,
+                         "开票金额超出单张上限，请拆分为多张申请");
+        return result;
+    }
+
+    const std::string email = ReadText(payload, "email");
+    if (email.find('@') == std::string::npos || email.size() < 5)
+    {
+        result.setResult(ApiErrorCode::ApiError_InvalidOperation, "请填写接收电子发票的邮箱");
+        return result;
+    }
+
+    std::string address;
+    std::string phone;
+    std::string bank;
+    std::string bankAccount;
+    if (type == "special")
+    {
+        address = ReadText(payload, "address");
+        phone = ReadText(payload, "phone");
+        bank = ReadText(payload, "bank");
+        bankAccount = ReadText(payload, "bankAccount");
+        if (address.empty() || phone.empty() || bank.empty() || bankAccount.empty())
+        {
+            result.setResult(ApiErrorCode::ApiError_InvalidOperation,
+                             "增值税专用发票需要注册地址、注册电话、开户银行与银行账号");
+            return result;
+        }
+    }
+
+    std::vector<std::string> orderNos;
+    if (payload.isMember("orderNos") && payload["orderNos"].isArray())
+    {
+        for (const auto &value : payload["orderNos"])
+        {
+            if (value.isString())
+            {
+                orderNos.push_back(TrimText(value.asString()));
+            }
+        }
+    }
+    const std::string orderNosLiteral = BuildTextArrayLiteral(orderNos);
+    const std::string remark = ReadText(payload, "remark");
+
+    auto db = drogon::app().getDbClient();
+    try
+    {
+        const int teamId = ResolveAdminTeamId(db, userId);
+        if (teamId <= 0)
+        {
+            result.setResult(ApiErrorCode::ApiError_InvalidOperation,
+                             "仅团队管理员可提交开票申请");
+            return result;
+        }
+
+        // 同团队同金额已有待开票记录，多半是连点或没刷新就重提，挡在写库前
+        auto duplicated = db->execSqlSync(
+            "select id from invoice_request "
+            "where team_id = $1 and amount_cents = $2 and status = 1 limit 1",
+            teamId, std::to_string(amountCents));
+        if (!duplicated.empty())
+        {
+            const long long existingId = duplicated[0]["id"].as<long long>();
+            result.jsondata["duplicatedId"] = static_cast<Json::Int64>(existingId);
+            result.setResult(ApiErrorCode::ApiError_InvalidOperation,
+                             "已有一张相同金额的待开票申请，请等待处理或先撤销后重提");
+            return result;
+        }
+
+        auto inserted = db->execSqlSync(
+            "insert into invoice_request (team_id, user_id, invoice_type, title, tax_no, content, "
+            "        amount_cents, email, address, phone, bank, bank_account, order_nos, remark) "
+            "values ($1, $2, $3, $4, $5, $6, $7::bigint, $8, $9, $10, $11, $12, $13::text[], $14) "
+            "returning id",
+            teamId, userId, type, title, taxNo, content, std::to_string(amountCents),
+            email, address, phone, bank, bankAccount, orderNosLiteral, remark);
+
+        result.jsondata["id"] =
+            inserted.empty() ? Json::Value() : Json::Value(static_cast<Json::Int64>(
+                                   inserted[0]["id"].as<long long>()));
+        result.jsondata["teamId"] = teamId;
+        result.jsondata["amountCents"] = static_cast<Json::Int64>(amountCents);
+        result.jsondata["status"] = 1;
+        result.setResult(ApiErrorCode::ApiError_Success, "开票申请已提交，财务处理后可在本页查看进度");
+    }
+    catch (const drogon::orm::DrogonDbException &e)
+    {
+        LOG_ERROR << "ApplyInvoice 失败: " << e.base().what();
+        result.setResult(ApiErrorCode::ApiError_DatabaseError);
+    }
+    return result;
+}
+
+HttpResult TeamService::ListInvoices(int userId, int status, int page, int size)
+{
+    HttpResult result;
+    if (page <= 0)
+    {
+        page = 1;
+    }
+    if (size <= 0 || size > 100)
+    {
+        size = 20;
+    }
+
+    auto db = drogon::app().getDbClient();
+    try
+    {
+        const int teamId = ResolveAdminTeamId(db, userId);
+        if (teamId <= 0)
+        {
+            result.setResult(ApiErrorCode::ApiError_InvalidOperation,
+                             "仅团队管理员可查看开票申请");
+            return result;
+        }
+
+        auto countRows = db->execSqlSync(
+            "select count(*) as total from invoice_request "
+            "where team_id = $1 and ($2::int = 0 or status = $2::int)",
+            teamId, status);
+        const int64_t total = countRows.empty() ? 0 : countRows[0]["total"].as<int64_t>();
+
+        auto rows = db->execSqlSync(
+            std::string("select ") + kInvoiceSelectColumns +
+                "from invoice_request i join team t on t.id = i.team_id "
+                "where i.team_id = $1 and ($2::int = 0 or i.status = $2::int) "
+                "order by i.created_at desc, i.id desc limit $3::int offset $4::int",
+            teamId, status, size, (page - 1) * size);
+
+        Json::Value items(Json::arrayValue);
+        for (const auto &r : rows)
+        {
+            items.append(InvoiceRowToJson(r));
+        }
+        result.jsondata["items"] = items;
+        result.jsondata["total"] = static_cast<Json::Int64>(total);
+        result.jsondata["page"] = page;
+        result.jsondata["size"] = size;
+        result.setResult(ApiErrorCode::ApiError_Success);
+    }
+    catch (const drogon::orm::DrogonDbException &e)
+    {
+        LOG_ERROR << "ListInvoices 失败: " << e.base().what();
+        result.setResult(ApiErrorCode::ApiError_DatabaseError);
+    }
+    return result;
+}
+
+HttpResult TeamService::CancelInvoice(int userId, long long invoiceId)
+{
+    HttpResult result;
+    if (invoiceId <= 0)
+    {
+        result.setResult(ApiErrorCode::ApiError_InvalidOperation, "开票申请不存在");
+        return result;
+    }
+
+    auto db = drogon::app().getDbClient();
+    try
+    {
+        const int teamId = ResolveAdminTeamId(db, userId);
+        if (teamId <= 0)
+        {
+            result.setResult(ApiErrorCode::ApiError_InvalidOperation,
+                             "仅团队管理员可撤销开票申请");
+            return result;
+        }
+
+        // 只有待开票能撤销：已开票的只能走财务冲红，已驳回的本来就没开
+        auto rows = db->execSqlSync(
+            "update invoice_request set status = 4, updated_at = now() "
+            "where id = $1::bigint and team_id = $2 and status = 1 returning id",
+            std::to_string(invoiceId), teamId);
+        if (rows.empty())
+        {
+            result.setResult(ApiErrorCode::ApiError_InvalidOperation,
+                             "该申请不存在或已处理，无法撤销");
+            return result;
+        }
+        result.jsondata["id"] = static_cast<Json::Int64>(invoiceId);
+        result.jsondata["status"] = 4;
+        result.setResult(ApiErrorCode::ApiError_Success, "开票申请已撤销");
+    }
+    catch (const drogon::orm::DrogonDbException &e)
+    {
+        LOG_ERROR << "CancelInvoice 失败: " << e.base().what();
+        result.setResult(ApiErrorCode::ApiError_DatabaseError);
+    }
+    return result;
+}
+
+HttpResult TeamService::VendorListInvoices(int operatorUserId,
+                                           int status,
+                                           const std::string &keyword,
+                                           int page,
+                                           int size)
+{
+    HttpResult result;
+    if (page <= 0)
+    {
+        page = 1;
+    }
+    if (size <= 0 || size > 100)
+    {
+        size = 20;
+    }
+
+    auto db = drogon::app().getDbClient();
+    try
+    {
+        int ownTeamId = 0;
+        std::string roleCode;
+        if (!IsVendorOperator(db, operatorUserId, ownTeamId, roleCode))
+        {
+            result.setResult(ApiErrorCode::ApiError_InvalidOperation,
+                             "仅厂商团队可处理开票申请");
+            return result;
+        }
+
+        const std::string keywordText = TrimText(keyword);
+        // 关键字同时匹配团队名 / 发票抬头 / 发票号；空关键字视为不过滤。
+        // 待开票排在最前，财务打开就是待办队列。
+        auto countRows = db->execSqlSync(
+            "select count(*) as total from invoice_request i join team t on t.id = i.team_id "
+            "where ($1::int = 0 or i.status = $1::int) "
+            "  and (nullif($2::text, '') is null "
+            "       or t.name ilike '%' || $2::text || '%' "
+            "       or i.title ilike '%' || $2::text || '%' "
+            "       or i.invoice_no ilike '%' || $2::text || '%')",
+            status, keywordText);
+        const int64_t total = countRows.empty() ? 0 : countRows[0]["total"].as<int64_t>();
+
+        auto rows = db->execSqlSync(
+            std::string("select ") + kInvoiceSelectColumns +
+                "from invoice_request i join team t on t.id = i.team_id "
+                "where ($1::int = 0 or i.status = $1::int) "
+                "  and (nullif($2::text, '') is null "
+                "       or t.name ilike '%' || $2::text || '%' "
+                "       or i.title ilike '%' || $2::text || '%' "
+                "       or i.invoice_no ilike '%' || $2::text || '%') "
+                "order by (i.status = 1) desc, i.created_at desc, i.id desc "
+                "limit $3::int offset $4::int",
+            status, keywordText, size, (page - 1) * size);
+
+        Json::Value items(Json::arrayValue);
+        for (const auto &r : rows)
+        {
+            items.append(InvoiceRowToJson(r));
+        }
+        result.jsondata["items"] = items;
+        result.jsondata["total"] = static_cast<Json::Int64>(total);
+        result.jsondata["page"] = page;
+        result.jsondata["size"] = size;
+        result.setResult(ApiErrorCode::ApiError_Success);
+    }
+    catch (const drogon::orm::DrogonDbException &e)
+    {
+        LOG_ERROR << "VendorListInvoices 失败: " << e.base().what();
+        result.setResult(ApiErrorCode::ApiError_DatabaseError);
+    }
+    return result;
+}
+
+HttpResult TeamService::VendorHandleInvoice(int operatorUserId,
+                                            long long invoiceId,
+                                            const std::string &action,
+                                            const std::string &invoiceNo,
+                                            const std::string &invoiceUrl,
+                                            const std::string &rejectReason)
+{
+    HttpResult result;
+    if (invoiceId <= 0)
+    {
+        result.setResult(ApiErrorCode::ApiError_InvalidOperation, "开票申请不存在");
+        return result;
+    }
+
+    const std::string act = LowerAscii(TrimText(action));
+    if (act != "approve" && act != "reject")
+    {
+        result.setResult(ApiErrorCode::ApiError_InvalidOperation,
+                         "action 只能是 approve 或 reject");
+        return result;
+    }
+
+    const std::string no = TrimText(invoiceNo);
+    const std::string url = TrimText(invoiceUrl);
+    const std::string reason = TrimText(rejectReason);
+    if (act == "approve" && no.empty())
+    {
+        result.setResult(ApiErrorCode::ApiError_InvalidOperation, "标记开票完成需要填写发票号码");
+        return result;
+    }
+    if (act == "reject" && reason.empty())
+    {
+        result.setResult(ApiErrorCode::ApiError_InvalidOperation,
+                         "驳回需要填写原因，客户据此修改后重新提交");
+        return result;
+    }
+
+    auto db = drogon::app().getDbClient();
+    try
+    {
+        int ownTeamId = 0;
+        std::string roleCode;
+        if (!IsVendorOperator(db, operatorUserId, ownTeamId, roleCode))
+        {
+            result.setResult(ApiErrorCode::ApiError_InvalidOperation,
+                             "仅厂商团队可处理开票申请");
+            return result;
+        }
+
+        // 只允许从「待开票」流转：两个人同时处理时，后一个会拿到 0 行并被告知已处理
+        const std::string idText = std::to_string(invoiceId);
+        bool affected = false;
+        if (act == "approve")
+        {
+            affected = !db->execSqlSync(
+                            "update invoice_request set status = 2, invoice_no = $2, "
+                            "       invoice_url = $3, handled_by = $4, handled_at = now(), "
+                            "       reject_reason = '', updated_at = now() "
+                            "where id = $1::bigint and status = 1 returning id",
+                            idText, no, url, operatorUserId)
+                            .empty();
+        }
+        else
+        {
+            affected = !db->execSqlSync(
+                            "update invoice_request set status = 3, reject_reason = $2, "
+                            "       handled_by = $3, handled_at = now(), updated_at = now() "
+                            "where id = $1::bigint and status = 1 returning id",
+                            idText, reason, operatorUserId)
+                            .empty();
+        }
+        if (!affected)
+        {
+            result.setResult(ApiErrorCode::ApiError_InvalidOperation,
+                             "该申请不存在或已被处理");
+            return result;
+        }
+
+        result.jsondata["id"] = static_cast<Json::Int64>(invoiceId);
+        result.jsondata["status"] = act == "approve" ? 2 : 3;
+        result.setResult(ApiErrorCode::ApiError_Success,
+                         act == "approve" ? "已标记开票完成" : "已驳回该申请");
+    }
+    catch (const drogon::orm::DrogonDbException &e)
+    {
+        LOG_ERROR << "VendorHandleInvoice 失败: " << e.base().what();
+        result.setResult(ApiErrorCode::ApiError_DatabaseError);
+    }
+    return result;
+}
+
 } // namespace Services
 } // namespace UEAdminAPI

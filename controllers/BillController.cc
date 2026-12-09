@@ -1,6 +1,7 @@
 #include "BillController.h"
 
 #include "services/BillService.h"
+#include "services/TeamService.h"
 #include "utils/ApiErrorCodes.h"
 #include "utils/HttpResult.h"
 
@@ -244,4 +245,64 @@ Task<HttpResponsePtr> BillController::wechatNotify(HttpRequestPtr req)
     auto resp = HttpResponse::newHttpJsonResponse(json);
     resp->setStatusCode(reply.ok ? k200OK : k400BadRequest);
     co_return resp;
+}
+
+// ---------------------------------------------------------------- 在线开票申请
+//
+// 权限全部在服务层判定（团队管理员 / 厂商团队），控制器只做参数搬运，
+// 避免同一套权限规则在两层各写一遍、改一处漏一处。
+
+namespace {
+
+int ReadIntQuery(const HttpRequestPtr &req, const char *name, int fallback)
+{
+    const std::string text = req->getParameter(name);
+    if (text.empty())
+    {
+        return fallback;
+    }
+    try
+    {
+        return std::stoi(text);
+    }
+    catch (const std::exception &)
+    {
+        return fallback;
+    }
+}
+
+} // namespace
+
+Task<HttpResponsePtr> BillController::applyInvoice(HttpRequestPtr req)
+{
+    UEAdminAPI::utils::HttpResult result;
+    auto reqJson = req->getJsonObject();
+    if (!reqJson)
+    {
+        result.setResult(ApiErrorCode::ApiError_InvalidOperation, "请求体必须是 JSON");
+        co_return JsonResponse(result);
+    }
+    co_return JsonResponse(TeamService::ApplyInvoice(CurrentUserId(req), *reqJson));
+}
+
+Task<HttpResponsePtr> BillController::listInvoices(HttpRequestPtr req)
+{
+    const int status = ReadIntQuery(req, "status", 0);
+    const int page = ReadIntQuery(req, "page", 1);
+    const int size = ReadIntQuery(req, "size", 20);
+    co_return JsonResponse(TeamService::ListInvoices(CurrentUserId(req), status, page, size));
+}
+
+Task<HttpResponsePtr> BillController::cancelInvoice(HttpRequestPtr req, std::string invoiceId)
+{
+    long long id = 0;
+    try
+    {
+        id = std::stoll(invoiceId);
+    }
+    catch (const std::exception &)
+    {
+        id = 0;
+    }
+    co_return JsonResponse(TeamService::CancelInvoice(CurrentUserId(req), id));
 }

@@ -17,6 +17,12 @@ public:
     ADD_METHOD_TO(VendorController::removeMember, "/api/vendor/teams/{1}/members/{2}", Delete, "AuthFilter");
     ADD_METHOD_TO(VendorController::moveMembers, "/api/vendor/teams/{1}/members/move-in", Post, "AuthFilter");
     ADD_METHOD_TO(VendorController::listCandidates, "/api/vendor/users", Get, "AuthFilter");
+    // 开票申请：待办队列与开票 / 驳回处理
+    ADD_METHOD_TO(VendorController::listInvoices, "/api/vendor/invoices", Get, "AuthFilter");
+    ADD_METHOD_TO(VendorController::handleInvoice,
+                  "/api/vendor/invoices/{1}/handle",
+                  Post,
+                  "AuthFilter");
     METHOD_LIST_END
 
     Task<HttpResponsePtr> listTeams(HttpRequestPtr req);
@@ -26,4 +32,6 @@ public:
     Task<HttpResponsePtr> removeMember(HttpRequestPtr req, std::string teamId, std::string userId);
     Task<HttpResponsePtr> moveMembers(HttpRequestPtr req, std::string teamId);
     Task<HttpResponsePtr> listCandidates(HttpRequestPtr req);
+    Task<HttpResponsePtr> listInvoices(HttpRequestPtr req);
+    Task<HttpResponsePtr> handleInvoice(HttpRequestPtr req, std::string invoiceId);
 };

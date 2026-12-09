@@ -248,3 +248,58 @@ Task<HttpResponsePtr> VendorController::listCandidates(HttpRequestPtr req)
     co_return Respond(TeamService::VendorListCandidates(CurrentUserId(req), keyword,
                                                         excludeTeamId, limit));
 }
+
+Task<HttpResponsePtr> VendorController::listInvoices(HttpRequestPtr req)
+{
+    int status = 0;
+    if (!req->getParameter("status").empty())
+    {
+        status = ParseId(req->getParameter("status"));
+    }
+    int page = 1;
+    if (!req->getParameter("page").empty())
+    {
+        page = ParseId(req->getParameter("page"));
+    }
+    int size = 20;
+    if (!req->getParameter("size").empty())
+    {
+        size = ParseId(req->getParameter("size"));
+    }
+    co_return Respond(TeamService::VendorListInvoices(CurrentUserId(req), status,
+                                                      req->getParameter("keyword"),
+                                                      page, size));
+}
+
+Task<HttpResponsePtr> VendorController::handleInvoice(HttpRequestPtr req, std::string invoiceId)
+{
+    const long long id = ParseId(invoiceId);
+    if (id <= 0)
+    {
+        UEAdminAPI::utils::HttpResult result;
+        result.setResult(ApiErrorCode::ApiError_InvalidOperation, "开票申请不存在");
+        co_return Respond(result);
+    }
+
+    auto reqJson = req->getJsonObject();
+    if (!reqJson)
+    {
+        UEAdminAPI::utils::HttpResult result;
+        result.setResult(ApiErrorCode::ApiError_MissingRequiredArgs, "请求体必须是 JSON");
+        co_return Respond(result);
+    }
+
+    auto readText = [&](const char *key) -> std::string {
+        if (!reqJson->isMember(key) || !(*reqJson)[key].isString())
+        {
+            return "";
+        }
+        return (*reqJson)[key].asString();
+    };
+
+    co_return Respond(TeamService::VendorHandleInvoice(CurrentUserId(req), id,
+                                                       readText("action"),
+                                                       readText("invoiceNo"),
+                                                       readText("invoiceUrl"),
+                                                       readText("rejectReason")));
+}

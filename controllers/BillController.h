@@ -19,6 +19,10 @@ public:
     ADD_METHOD_TO(BillController::getOrder, "/api/bill/order/{1}", Get, "AuthFilter");
     ADD_METHOD_TO(BillController::listTransactions, "/api/bill/transactions", Get, "AuthFilter");
     ADD_METHOD_TO(BillController::listOrders, "/api/bill/orders", Get, "AuthFilter");
+    // 在线开票：客户提交申请 / 查进度 / 撤销（限团队管理员，校验在服务层）
+    ADD_METHOD_TO(BillController::applyInvoice, "/api/bill/invoice", Post, "AuthFilter");
+    ADD_METHOD_TO(BillController::listInvoices, "/api/bill/invoices", Get, "AuthFilter");
+    ADD_METHOD_TO(BillController::cancelInvoice, "/api/bill/invoice/{1}/cancel", Post, "AuthFilter");
     // 二维码按 orderNo 静态生成，不含用户数据，不需要登录
     ADD_METHOD_TO(BillController::qrPlaceholder, "/api/bill/qr/{1}", Get);
     // 渠道异步通知：由支付宝/微信服务器直接 POST，不能经过 AuthFilter
@@ -34,6 +38,9 @@ public:
     Task<HttpResponsePtr> mockPaid(HttpRequestPtr req, std::string orderNo);
     Task<HttpResponsePtr> listTransactions(HttpRequestPtr req);
     Task<HttpResponsePtr> listOrders(HttpRequestPtr req);
+    Task<HttpResponsePtr> applyInvoice(HttpRequestPtr req);
+    Task<HttpResponsePtr> listInvoices(HttpRequestPtr req);
+    Task<HttpResponsePtr> cancelInvoice(HttpRequestPtr req, std::string invoiceId);
     Task<HttpResponsePtr> qrPlaceholder(HttpRequestPtr req, std::string orderNo);
     Task<HttpResponsePtr> alipayNotify(HttpRequestPtr req);
     Task<HttpResponsePtr> wechatNotify(HttpRequestPtr req);

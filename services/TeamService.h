@@ -173,6 +173,31 @@ public:
 
     // 从指定团队移除成员（权限由调用方校验；owner/自己/最后管理员等保护在内）
     static utils::HttpResult RemoveMemberInTeam(int operatorUserId, int teamId, int memberUserId);
+
+    // ---------------------------------------------------------------- 在线开票申请
+    //
+    // 客户侧：提交申请（限团队管理员）与查询本团队记录。
+    // 发票本身由财务系统开具，本表只做受理与进度记录，发票号由厂商侧人工回填。
+    static utils::HttpResult ApplyInvoice(int userId, const Json::Value &payload);
+    static utils::HttpResult ListInvoices(int userId, int status, int page, int size);
+
+    // 客户撤销：只有「待开票」状态可以取消，已开票的走财务冲红
+    static utils::HttpResult CancelInvoice(int userId, long long invoiceId);
+
+    // 厂商侧：跨团队待开票列表（可按状态 / 关键字筛选）
+    static utils::HttpResult VendorListInvoices(int operatorUserId,
+                                                int status,
+                                                const std::string &keyword,
+                                                int page,
+                                                int size);
+
+    // 厂商侧处理：action=approve 回填发票号与下载地址；action=reject 回填驳回原因
+    static utils::HttpResult VendorHandleInvoice(int operatorUserId,
+                                                 long long invoiceId,
+                                                 const std::string &action,
+                                                 const std::string &invoiceNo,
+                                                 const std::string &invoiceUrl,
+                                                 const std::string &rejectReason);
 };
 
 } // namespace Services
