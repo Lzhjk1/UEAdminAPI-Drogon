@@ -5,12 +5,15 @@
 using namespace drogon;
 
 // 厂商超管：团队列表 / 付费期 / 云端功能授权
+// 团队列表与订阅走 VendorConsoleFilter（超管或厂商团队管理员），与反馈、安装包、资源市场等
+// 厂端接口口径一致：订阅由销售在客户端「厂商管理 → 订阅管理」里开通，不再只限用户级 Admin 位。
+// 云端功能授权仍走 AdminFilter（仅用户级超管）。
 class AdminController : public drogon::HttpController<AdminController>
 {
 public:
     METHOD_LIST_BEGIN
-    ADD_METHOD_TO(AdminController::listTeams, "/api/admin/teams", Get, "AuthFilter", "AdminFilter");
-    ADD_METHOD_TO(AdminController::setSubscription, "/api/admin/teams/{1}/subscription", Put, "AuthFilter", "AdminFilter");
+    ADD_METHOD_TO(AdminController::listTeams, "/api/admin/teams", Get, "AuthFilter", "VendorConsoleFilter");
+    ADD_METHOD_TO(AdminController::setSubscription, "/api/admin/teams/{1}/subscription", Put, "AuthFilter", "VendorConsoleFilter");
     ADD_METHOD_TO(AdminController::setFeatureAuth, "/api/admin/teams/{1}/feature-auth", Put, "AuthFilter", "AdminFilter");
 
     // 超级管理员：跨团队查看 / 修改
