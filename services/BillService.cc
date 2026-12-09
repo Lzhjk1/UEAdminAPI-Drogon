@@ -9,6 +9,7 @@
 #include "WechatPayProvider.h"
 #include "utils/ApiErrorCodes.h"
 #include "utils/PaymentConfig.h"
+#include "utils/PlanPricing.h"
 #include "utils/QrPng.h"
 #include "utils/PaymentUtils.h"
 
@@ -218,6 +219,11 @@ struct AddonSkuInfo
     int amount = 0;
     int days = 0;
     std::string description;
+    // 订阅 SKU（sub_<套餐>_<月数>m）专用：结算时按这里的信息写 team_subscription，
+    // 而不是像积分包 / 云空间那样写 team_addon。
+    bool isSubscription = false;
+    std::string planCode; // plan_config.code，例如 plus / pro / max / pdms
+    int months = 0;       // 1 / 3 / 12
 };
 
 bool LookupAddonSku(const std::string &sku, AddonSkuInfo &info)
@@ -250,6 +256,106 @@ bool LookupAddonSku(const std::string &sku, AddonSkuInfo &info)
         return true;
     }
     return false;
+}
+
+// plan_config 的 price_month / price_quarter 可空：NULL 表示按年付反推，
+// 填了数值（含 0）表示以后台配置为准。
+bool ReadNullableIntField(const drogon::orm::Field &field, int &out)
+{
+    if (field.isNull())
+    {
+        return false;
+    }
+    try
+    {
+        out = field.as<int>();
+        return true;
+    }
+    catch (const std::exception &)
+    {
+        return false;
+    }
+}
+
+// 订阅 SKU：sub_<套餐code>_<月数>m，例如 sub_plus_1m、sub_pro_3m、sub_max_12m。
+// 金额不写死，直接读 plan_config——运维改库即改价，与 GET /api/plan/list 展示同源，
+// 不会出现「页面显示 630、实际扣 680」这种两套价。
+bool LookupSubscriptionSku(const std::string &sku, AddonSkuInfo &info)
+{
+    if (sku.rfind("sub_", 0) != 0)
+    {
+        return false;
+    }
+    const std::string rest = sku.substr(4);
+    const std::string::size_type pos = rest.rfind('_');
+    if (pos == std::string::npos || pos == 0 || pos + 1 >= rest.size())
+    {
+        return false;
+    }
+    const std::string planCode = rest.substr(0, pos);
+    const std::string tail = rest.substr(pos + 1);
+    if (tail.back() != 'm')
+    {
+        return false;
+    }
+    const int months = std::atoi(tail.c_str());
+    if (months != 1 && months != 3 && months != 12)
+    {
+        return false;
+    }
+
+    try
+    {
+        auto db = drogon::app().getDbClient();
+        auto rows = db->execSqlSync(
+            "select code, name, price_year, price_month, price_quarter"
+            "  from plan_config"
+            " where code = $1 and status = 1",
+            planCode);
+        if (rows.empty())
+        {
+            return false;
+        }
+        const auto &r = rows[0];
+        const int yearPrice = r["price_year"].as<int>();
+        int monthPrice = 0;
+        int quarterPrice = 0;
+        const bool hasMonth = ReadNullableIntField(r["price_month"], monthPrice);
+        const bool hasQuarter = ReadNullableIntField(r["price_quarter"], quarterPrice);
+
+        const int priceYuan = PeriodPriceFromConfig(yearPrice, hasMonth, monthPrice,
+                                                    hasQuarter, quarterPrice, months);
+        // 算出来 0 元有两种情况：套餐本身免费（不卖），或后台显式关掉了这个周期
+        // （PDMS 月付 / 季付填 0，只开年付）。两种情况都不能下单。
+        if (priceYuan <= 0)
+        {
+            return false;
+        }
+
+        std::string planName = r["name"].as<std::string>();
+        info.amountCents = static_cast<int64_t>(priceYuan) * 100;
+        info.isSubscription = true;
+        info.planCode = planCode;
+        info.months = months;
+        info.days = months * 30;
+        info.description = planName + " " + std::to_string(months) + " 个月订阅";
+        return true;
+    }
+    catch (const std::exception &e)
+    {
+        LOG_ERROR << "订阅 SKU 价格读取失败 sku=" << sku << " err=" << e.what();
+        return false;
+    }
+}
+
+// 下单入口统一走这里：先试加购 SKU（价格写死），再试订阅 SKU（价格读 plan_config）。
+bool LookupSku(const std::string &sku, AddonSkuInfo &info)
+{
+    if (LookupAddonSku(sku, info))
+    {
+        return true;
+    }
+    return LookupSubscriptionSku(sku, info);
 }
 
 Task<PayCreateResult> CreateProviderOrder(int channel, const std::string &orderNo,
@@ -459,11 +565,64 @@ bool SettleOrder(const std::string &orderNo,
             const int teamId = r["team_id"].isNull() ? 0 : r["team_id"].as<int>();
             if (teamId <= 0)
             {
-                error = "加购订单缺少团队";
-                LOG_ERROR << "[Payment][" << source << "] 加购结算失败: orderNo=" << orderNo
-                          << " 缺少 team_id";
+                error = "订单缺少团队";
+                LOG_ERROR << "[Payment][" << source << "] 结算失败: orderNo=" << orderNo
+                          << " product=" << productCode << " 缺少 team_id";
                 return false;
             }
+
+            // 订阅订单：product_code 形如 sub_<套餐>_<月数>m，结算写 team_subscription。
+            // 起算日取「今天」与「现有订阅到期次日」的较大值——续费自动顺延，
+            // 不会把客户尚未用完的余量覆盖掉；到期日按自然月推进后回退一天（含首日），
+            // 月末由 PostgreSQL 自动 clamp（1/31 买 1 个月 → 2/27）。
+            // PDMS 与 AI 套餐是两条独立授权线，各算各的到期日。
+            if (productCode.rfind("sub_", 0) == 0)
+            {
+                auto settled = db->execSqlSync(
+                    "with o as ("
+                    "    update payment_order set status = 1, paid_at = now(), "
+                    "        provider_trade_no = coalesce(nullif($2, ''), provider_trade_no) "
+                    "    where order_no = $1 and status in (0, 2) "
+                    "    returning id, team_id, product_code, user_id"
+                    "), p as ("
+                    "    select o.team_id, o.user_id, "
+                    "           split_part(o.product_code, '_', 2) as plan_code, "
+                    "           replace(split_part(o.product_code, '_', 3), 'm', '')::int as months "
+                    "    from o"
+                    "), b as ("
+                    "    select p.*, greatest("
+                    "        current_date, "
+                    "        coalesce((select max(s.end_date) + 1 from team_subscription s "
+                    "                   where s.team_id = p.team_id "
+                    "                     and s.product = case when p.plan_code = 'pdms' "
+                    "                                          then 'pdms' else 'ueaicad' end "
+                    "                     and s.status = 1 "
+                    "                     and s.end_date >= current_date), current_date)"
+                    "    ) as start_d from p"
+                    "), i as ("
+                    "    insert into team_subscription "
+                    "        (team_id, product, plan, start_date, end_date, status, updated_by, is_trial) "
+                    "    select b.team_id, "
+                    "           case when b.plan_code = 'pdms' then 'pdms' else 'ueaicad' end, "
+                    "           case when b.plan_code = 'pdms' then 'network' else b.plan_code end, "
+                    "           b.start_d, "
+                    "           (b.start_d + (b.months::text || ' months')::interval "
+                    "                       - interval '1 day')::date, "
+                    "           1, b.user_id, false "
+                    "    from b returning id"
+                    ") select id from o",
+                    orderNo, providerTradeNo);
+                if (settled.empty())
+                {
+                    error.clear();
+                    return true;
+                }
+                LOG_INFO << "[Payment][" << source << "] 订阅开通成功 orderNo=" << orderNo
+                         << " product=" << productCode << " teamId=" << teamId;
+                error.clear();
+                return true;
+            }
+
             auto settled = db->execSqlSync(
                 "with o as ("
                 "    update payment_order set status = 1, paid_at = now(), "
@@ -792,9 +951,13 @@ Task<HttpResult> BillService::CreateAddonOrder(int userId, const std::string &sk
 {
     HttpResult result;
     AddonSkuInfo info;
-    if (!LookupAddonSku(sku, info))
+    if (!LookupSku(sku, info))
     {
-        result.setResult(ApiErrorCode::ApiError_InvalidOperation, "未知的加购商品");
+        // 订阅 SKU 命中但周期不开放（PDMS 只卖年付）也走这里，文案要能对上。
+        result.setResult(ApiErrorCode::ApiError_InvalidOperation,
+                         sku.rfind("sub_", 0) == 0
+                             ? "该套餐不支持所选周期，或套餐已下架"
+                             : "未知的加购商品");
         co_return result;
     }
     if (channel != 1 && channel != 2 && !(channel == 9 && MockPayEnabled()))
@@ -816,7 +979,7 @@ Task<HttpResult> BillService::CreateAddonOrder(int userId, const std::string &sk
         if (teamRows.empty())
         {
             result.setResult(ApiErrorCode::ApiError_InvalidOperation,
-                             "仅团队管理员可购买加购");
+                             "仅团队管理员可下单，请联系团队管理员");
             co_return result;
         }
         const int teamId = teamRows[0]["id"].as<int>();

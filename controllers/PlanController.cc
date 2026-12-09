@@ -7,35 +7,15 @@
 
 #include "utils/ApiErrorCodes.h"
 #include "utils/HttpResult.h"
+#include "utils/PlanPricing.h"
 
 using namespace UEAdminAPI;
 using namespace UEAdminAPI::utils;
 
 namespace {
 
-// 月付 / 季付：后台填了具体数值就用后台的，留空则按年付价反推。
-// 打折的是年付——月付 / 季付按原价，承诺一整年才给 9 折，因此
-//   年付 = 月付年化 × 0.9  →  月付 = 年付 ÷ 0.9 ÷ 12
-// 整数运算并四舍五入到元：月付 = (年付 × 10 + 54) ÷ 108；季付取月付的三倍，
-// 保证季付年化与月付年化一致。
-// 例：标准版年付 6800 → 月付 630、季付 1890，年化 7560，约为年付的 9 折（6804）。
-int DerivePeriodPrice(int yearPrice, int months)
-{
-    if (yearPrice <= 0 || months <= 0)
-    {
-        return 0;
-    }
-    if (months % 12 == 0)
-    {
-        return yearPrice * (months / 12);
-    }
-    const int monthly = (yearPrice * 10 + 54) / 108;
-    if (months == 3)
-    {
-        return monthly * 3;
-    }
-    return monthly * months;
-}
+// 周期价折算口径见 utils/PlanPricing.h——下单侧（BillService）引用同一份实现，
+// 避免「页面一个价、扣款另一个价」。
 
 // jsonb 列按文本取出后重新解析；解析失败给空数组，不让一个坏字段拖垮整页。
 Json::Value ParseJsonArray(const drogon::orm::Field &field)
