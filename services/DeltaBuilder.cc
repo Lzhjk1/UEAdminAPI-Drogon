@@ -235,10 +235,12 @@ int RunCommand(const std::string &command, std::string &output)
             output.append(buffer, readBytes);
         }
     }
-    const int rc = pclose(pipe);
+    const int rc =
 #ifdef _WIN32
+        _pclose(pipe);
     return rc;
 #else
+        pclose(pipe);
     return (WIFEXITED(rc) ? WEXITSTATUS(rc) : -1);
 #endif
 }

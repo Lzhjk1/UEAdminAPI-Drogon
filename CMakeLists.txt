@@ -25,6 +25,10 @@ if(MSVC)
     set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} /utf-8")
     # 抑制C++17迭代器基类弃用警告
     add_definitions(-D_SILENCE_CXX17_ITERATOR_BASE_CLASS_DEPRECATION_WARNING)
+    # windows.h 默认把 min/max 定义成宏，会破坏 std::min/std::max 与 std::numeric_limits<T>::max()
+    add_definitions(-DNOMINMAX)
+    # 启用 _popen/_pclose 等 POSIX 同义扩展（DeltaBuilder 等跨平台调用）
+    add_definitions(-D_CRT_SECURE_NO_WARNINGS)
 endif()
 
 add_executable(${PROJECT_NAME} main.cc)
