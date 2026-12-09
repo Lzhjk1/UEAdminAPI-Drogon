@@ -13,9 +13,12 @@ using namespace UEAdminAPI::utils;
 
 namespace {
 
-// 月付 / 季付：后台填了具体数值就用后台的，留空则按年费折算后打 9 折。
-// 与客户端约定同一口径——年费 × 月数 × 9 ÷ 120，整数运算无浮点尾差；
-// 例：标准版年费 6800 → 月付 510、季付 1530，年化 6120（年费的 90%）。
+// 月付 / 季付：后台填了具体数值就用后台的，留空则按年付价反推。
+// 打折的是年付——月付 / 季付按原价，承诺一整年才给 9 折，因此
+//   年付 = 月付年化 × 0.9  →  月付 = 年付 ÷ 0.9 ÷ 12
+// 整数运算并四舍五入到元：月付 = (年付 × 10 + 54) ÷ 108；季付取月付的三倍，
+// 保证季付年化与月付年化一致。
+// 例：标准版年付 6800 → 月付 630、季付 1890，年化 7560，约为年付的 9 折（6804）。
 int DerivePeriodPrice(int yearPrice, int months)
 {
     if (yearPrice <= 0 || months <= 0)
@@ -26,7 +29,12 @@ int DerivePeriodPrice(int yearPrice, int months)
     {
         return yearPrice * (months / 12);
     }
-    return yearPrice * months * 9 / 120;
+    const int monthly = (yearPrice * 10 + 54) / 108;
+    if (months == 3)
+    {
+        return monthly * 3;
+    }
+    return monthly * months;
 }
 
 // jsonb 列按文本取出后重新解析；解析失败给空数组，不让一个坏字段拖垮整页。
