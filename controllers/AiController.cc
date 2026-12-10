@@ -184,7 +184,7 @@ AiSettings DefaultAiSettings()
     const auto config = LoadAiConfig();
     settings.standard.model = config.model;
     settings.standard.multiplier = 1.0;
-    settings.standard.plans = {"free", "plus", "trial", "legacy"};
+    settings.standard.plans = {"free", "plus", "trial", "legacy", "pro", "max"};
     settings.flagship.model = config.model;
     settings.flagship.multiplier = 10.0;
     settings.flagship.plans = {"pro", "max"};
@@ -405,18 +405,34 @@ struct AiUpstream
 };
 
 std::string AiTierForPlan(const AiSettings &settings, const std::string &plan,
-                          bool trial)
+                          bool trial, const std::string &preferred = {})
 {
     if (trial)
     {
         return "standard";
     }
-    const auto &plans = settings.flagship.plans;
-    if (std::find(plans.begin(), plans.end(), plan) != plans.end())
+    // standard.plans / flagship.plans 都是「该套餐能用哪些档位」的清单，
+    // 不再是谁优先的问题：重套餐默认走标准模型省钱，要用旗舰得显式选。
+    const auto canUse = [&plan](const std::vector<std::string> &plans)
+    {
+        return std::find(plans.begin(), plans.end(), plan) != plans.end();
+    };
+    const bool standardOk = canUse(settings.standard.plans);
+    const bool flagshipOk = canUse(settings.flagship.plans);
+    if (preferred == "flagship" && flagshipOk)
     {
         return "flagship";
     }
-    return "standard";
+    if (preferred == "standard" && standardOk)
+    {
+        return "standard";
+    }
+    // 没说或者无权用所选档位：默认标准，实在没标准权限再给旗舰
+    if (standardOk)
+    {
+        return "standard";
+    }
+    return flagshipOk ? "flagship" : "standard";
 }
 
 std::string AiModelForTier(const AiUpstream &upstream,
@@ -1064,7 +1080,14 @@ Task<HttpResponsePtr> AiController::chat(HttpRequestPtr req)
     const int teamId = TeamIdForUser(userId);
     const int gateKey = AiGateKey(teamId, userId);
     const std::string plan = access.plan.empty() ? "free" : access.plan;
-    const std::string tier = AiTierForPlan(settings, plan, access.isTrial);
+    // 用户可在请求里显式选档位（standard / flagship）；不传就按默认走标准模型
+    std::string preferredTier;
+    if ((*body).isMember("modelTier") && (*body)["modelTier"].isString())
+    {
+        preferredTier = (*body)["modelTier"].asString();
+    }
+    const std::string tier =
+        AiTierForPlan(settings, plan, access.isTrial, preferredTier);
     int teamLimit = settings.teamConcurrency.count(plan)
                         ? settings.teamConcurrency.at(plan)
                         : 4;
