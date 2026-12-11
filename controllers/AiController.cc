@@ -207,10 +207,20 @@ struct AiTier
     std::vector<std::string> plans;
 };
 
+struct AiModelEntry
+{
+    std::string id;
+    std::string name;
+    std::string note;
+    double multiplier = 1.0;
+    bool enabled = true;
+};
+
 struct AiSettings
 {
     AiTier standard;
     AiTier flagship;
+    std::vector<AiModelEntry> models;
     int globalConcurrency = 32;
     std::map<std::string, int> teamConcurrency;
     int tpm = 200000;
@@ -249,6 +259,49 @@ std::vector<std::string> StringArray(const Json::Value &node,
         }
     }
     return out.empty() ? fallback : out;
+}
+
+std::vector<AiModelEntry> ParseModelEntries(const Json::Value &array)
+{
+    std::vector<AiModelEntry> entries;
+    if (!array.isArray())
+    {
+        return entries;
+    }
+    for (const auto &item : array)
+    {
+        if (!item.isObject())
+        {
+            continue;
+        }
+        AiModelEntry entry;
+        if (item.isMember("id") && item["id"].isString())
+        {
+            entry.id = item["id"].asString();
+        }
+        if (entry.id.empty())
+        {
+            continue;
+        }
+        if (item.isMember("name") && item["name"].isString())
+        {
+            entry.name = item["name"].asString();
+        }
+        if (item.isMember("note") && item["note"].isString())
+        {
+            entry.note = item["note"].asString();
+        }
+        if (item.isMember("multiplier") && item["multiplier"].isNumeric())
+        {
+            entry.multiplier = std::clamp(item["multiplier"].asDouble(), 0.1, 100.0);
+        }
+        if (item.isMember("enabled") && item["enabled"].isBool())
+        {
+            entry.enabled = item["enabled"].asBool();
+        }
+        entries.push_back(entry);
+    }
+    return entries;
 }
 
 AiSettings ParseAiSettings(const Json::Value &data)
@@ -291,6 +344,10 @@ AiSettings ParseAiSettings(const Json::Value &data)
             settings.flagship.plans =
                 StringArray(tier["plans"], settings.flagship.plans);
         }
+    }
+    if (data.isMember("models") && data["models"].isArray())
+    {
+        settings.models = ParseModelEntries(data["models"]);
     }
     if (data.isMember("concurrency") && data["concurrency"].isObject())
     {
@@ -376,6 +433,18 @@ Json::Value AiSettingsToJson(const AiSettings &settings)
         thresholds.append(value);
     }
     data["alerts"]["thresholds"] = thresholds;
+    Json::Value modelArray(Json::arrayValue);
+    for (const auto &entry : settings.models)
+    {
+        Json::Value item;
+        item["id"] = entry.id;
+        item["name"] = entry.name;
+        item["note"] = entry.note;
+        item["multiplier"] = entry.multiplier;
+        item["enabled"] = entry.enabled;
+        modelArray.append(item);
+    }
+    data["models"] = modelArray;
     return data;
 }
 
@@ -860,11 +929,60 @@ int TokenQuotaForPlan(const std::string &plan, bool trial)
     return 0;
 }
 
+// 模型清单只让厂商侧改：厂商团队的人，或平台超管。
+// 企业自己的管理员（privilege 带 Admin）只能看不能改 —— 清单决定平台上卖哪些模型，
+// 倍率又直接关系到扣多少积分，跟着客户走会把计费弄乱。
+static bool IsVendorSideUser(int userId)
+{
+    auto db = drogon::app().getDbClient();
+    try
+    {
+        auto rows = db->execSqlSync(
+            "select ("
+            "  exists(select 1 from team_member tm join team t on t.id = tm.team_id "
+            "         where tm.user_id = $1 and tm.status = 1 and coalesce(t.is_vendor, false)) "
+            "  or exists(select 1 from user_system_role usr join role sr on sr.id = usr.role_id "
+            "            where usr.user_id = $1 and sr.code = 'super_admin')"
+            ") as ok",
+            userId);
+        return !rows.empty() && rows[0]["ok"].as<bool>();
+    }
+    catch (const drogon::orm::DrogonDbException &e)
+    {
+        LOG_ERROR << "IsVendorSideUser 失败: " << e.base().what();
+        return false;
+    }
+}
+
 // 给客户端的可选模型清单。配置文件写了 Models 就用它；没写就从现成的两档
 // 拼一份并去重，保证老部署也返回非空。永远不含 Key 之类的服务端配置。
+bool CanEditModels(int userId)
+{
+    return IsVendorSideUser(userId);
+}
+
 Json::Value AiModelCatalog()
 {
     Json::Value list(Json::arrayValue);
+    const auto settings = LoadAiSettings();
+    // 客户端设置页维护的清单优先；停用的不下发。
+    if (!settings.models.empty())
+    {
+        for (const auto &entry : settings.models)
+        {
+            if (!entry.enabled)
+            {
+                continue;
+            }
+            Json::Value item;
+            item["id"] = entry.id;
+            item["name"] = entry.name.empty() ? entry.id : entry.name;
+            item["note"] = entry.note;
+            item["multiplier"] = std::max(0.1, entry.multiplier);
+            list.append(item);
+        }
+        return list;
+    }
     const auto config = LoadAiConfig();
     if (!config.models.empty())
     {
@@ -879,7 +997,6 @@ Json::Value AiModelCatalog()
         }
         return list;
     }
-    const auto settings = LoadAiSettings();
     std::vector<std::string> seen;
     const auto push = [&list, &seen](const std::string &id,
                                      const std::string &label,
@@ -902,8 +1019,18 @@ Json::Value AiModelCatalog()
 
 double ModelMultiplierFor(const std::string &model)
 {
-    // 配置文件里的模型清单优先：清单里显式写了倍率就以它为准，
-    // 这样加一个模型只需要改 config.yaml，不用动库里的两档配置。
+    // 优先级：客户端设置页维护的清单 > 配置文件清单 > 库里两档配置。
+    const auto settings = LoadAiSettings();
+    if (!model.empty())
+    {
+        for (const auto &entry : settings.models)
+        {
+            if (model == entry.id)
+            {
+                return std::max(0.1, entry.multiplier);
+            }
+        }
+    }
     if (!model.empty())
     {
         const auto catalog = LoadAiConfig();
@@ -915,7 +1042,6 @@ double ModelMultiplierFor(const std::string &model)
             }
         }
     }
-    const auto settings = LoadAiSettings();
     if (!model.empty() && model == settings.standard.model)
     {
         return std::max(0.1, settings.standard.multiplier);
@@ -1355,13 +1481,60 @@ Task<HttpResponsePtr> AiController::chat(HttpRequestPtr req)
 Task<HttpResponsePtr> AiController::models(HttpRequestPtr req)
 {
     HttpResult result;
-    if (CurrentUserId(req) < 0)
+    const int userId = CurrentUserId(req);
+    if (userId < 0)
     {
         result.setResult(ApiError_TokenInvalidOrExpired);
         co_return JsonResponse(result);
     }
     result.jsondata["models"] = AiModelCatalog();
+    result.jsondata["canEdit"] = CanEditModels(userId);
     result.setResult(ApiError_Success);
+    co_return JsonResponse(result);
+}
+
+Task<HttpResponsePtr> AiController::modelsSave(HttpRequestPtr req)
+{
+    HttpResult result;
+    auto body = req->getJsonObject();
+    if (!body)
+    {
+        result.setResult(ApiError_InvalidJsonFormat);
+        co_return JsonResponse(result);
+    }
+    auto db = drogon::app().getDbClient();
+    if (!db)
+    {
+        result.setResult(ApiError_DatabaseError);
+        co_return JsonResponse(result);
+    }
+    try
+    {
+        AiSettings settings = LoadAiSettings();
+        if (body->isMember("models"))
+        {
+            settings.models = ParseModelEntries((*body)["models"]);
+        }
+        else
+        {
+            settings.models.clear();
+        }
+        Json::StreamWriterBuilder builder;
+        builder["indentation"] = "";
+        const std::string text = Json::writeString(builder, AiSettingsToJson(settings));
+        db->execSqlSync(
+            "insert into ai_setting (id, data, updated_at) values (1, $1::jsonb, now()) "
+            "on conflict (id) do update set data = excluded.data, updated_at = now()",
+            text);
+        InvalidateAiSettings();
+        result.jsondata["models"] = AiModelCatalog();
+        result.setResult(ApiError_Success);
+    }
+    catch (const drogon::orm::DrogonDbException &e)
+    {
+        LOG_ERROR << "保存模型清单失败: " << e.base().what();
+        result.setResult(ApiError_DatabaseError);
+    }
     co_return JsonResponse(result);
 }
 

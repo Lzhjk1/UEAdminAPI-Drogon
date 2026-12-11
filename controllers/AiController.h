@@ -14,6 +14,8 @@ public:
     ADD_METHOD_TO(AiController::usage, "/api/ai/usage", Get, "AuthFilter");
     // 客户端可选的模型清单：来自配置文件，随加随用，不受套餐限制。
     ADD_METHOD_TO(AiController::models, "/api/ai/models", Get, "AuthFilter");
+    ADD_METHOD_TO(AiController::modelsSave, "/api/ai/models/save", Post,
+                  "AuthFilter", "VendorConsoleFilter");
 
     // AI 服务管理（厂商管理控制台）
     ADD_METHOD_TO(AiController::adminOverview, "/api/admin/ai/overview", Get,
@@ -44,6 +46,7 @@ public:
     // 用量查询：本人当月汇总；团队管理员额外返回团队汇总与按席位明细。
     Task<HttpResponsePtr> usage(HttpRequestPtr req);
     Task<HttpResponsePtr> models(HttpRequestPtr req);
+    Task<HttpResponsePtr> modelsSave(HttpRequestPtr req);
 
     Task<HttpResponsePtr> adminOverview(HttpRequestPtr req);
     Task<HttpResponsePtr> adminSettings(HttpRequestPtr req);
