@@ -161,7 +161,7 @@ custom_config:
     # 0 表示不可用；plan 代号 plus=标准版 / pro=高级版 / max=旗舰版。
     TokenQuota:
       free: 10000000
-      trial: 200000000
+      trial: 50000000
       plus: 400000000
       pro: 1000000000
       max: 2000000000

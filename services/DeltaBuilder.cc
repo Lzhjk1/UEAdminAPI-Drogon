@@ -26,6 +26,8 @@
 
 #ifndef _WIN32
 #include <sys/wait.h>
+#else
+#include <windows.h>
 #endif
 
 using namespace drogon;
@@ -208,13 +210,77 @@ std::string NicePrefix()
 #endif
 }
 
+#ifdef _WIN32
+// Windows 下不能用 _popen 跑带空格的工具路径：
+// _popen 会把整条命令再包一层引号交给 cmd /c，cmd 剥掉最外层引号后
+// 路径从第一个空格处断开（'C:\Program' is not recognized），
+// 且 _popen 只接 stdout，cmd 的错误在 stderr，导致报错信息全空。
+// 这里直接 CreateProcess + 合并 stdout/stderr。
+int RunCommandWin(const std::string &command, std::string &output)
+{
+    SECURITY_ATTRIBUTES sa;
+    sa.nLength = sizeof(sa);
+    sa.lpSecurityDescriptor = nullptr;
+    sa.bInheritHandle = TRUE;
+
+    HANDLE readPipe = nullptr;
+    HANDLE writePipe = nullptr;
+    if (!CreatePipe(&readPipe, &writePipe, &sa, 0))
+    {
+        output = "创建管道失败";
+        return -1;
+    }
+    SetHandleInformation(readPipe, HANDLE_FLAG_INHERIT, 0);
+
+    STARTUPINFOA si;
+    ZeroMemory(&si, sizeof(si));
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdOutput = writePipe;
+    si.hStdError = writePipe;
+    si.hStdInput = nullptr;
+
+    PROCESS_INFORMATION pi;
+    ZeroMemory(&pi, sizeof(pi));
+
+    std::string cmdline = command;
+    const BOOL started = CreateProcessA(nullptr, cmdline.data(), nullptr, nullptr, TRUE,
+                                        CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi);
+    CloseHandle(writePipe);
+    if (!started)
+    {
+        CloseHandle(readPipe);
+        output = "启动进程失败: " + std::to_string(GetLastError());
+        return -1;
+    }
+
+    char buffer[4096];
+    DWORD readBytes = 0;
+    while (ReadFile(readPipe, buffer, sizeof(buffer), &readBytes, nullptr) && readBytes > 0)
+    {
+        if (output.size() < 32 * 1024)
+        {
+            output.append(buffer, readBytes);
+        }
+    }
+
+    WaitForSingleObject(pi.hProcess, INFINITE);
+    DWORD exitCode = 1;
+    GetExitCodeProcess(pi.hProcess, &exitCode);
+
+    CloseHandle(pi.hProcess);
+    CloseHandle(pi.hThread);
+    CloseHandle(readPipe);
+    return static_cast<int>(exitCode);
+}
+#endif
+
 int RunCommand(const std::string &command, std::string &output)
 {
 #ifdef _WIN32
-    FILE *pipe = _popen(command.c_str(), "r");
+    return RunCommandWin(command, output);
 #else
     FILE *pipe = popen(command.c_str(), "r");
-#endif
     if (pipe == nullptr)
     {
         output = "启动进程失败";
@@ -235,12 +301,7 @@ int RunCommand(const std::string &command, std::string &output)
             output.append(buffer, readBytes);
         }
     }
-    const int rc =
-#ifdef _WIN32
-        _pclose(pipe);
-    return rc;
-#else
-        pclose(pipe);
+    const int rc = pclose(pipe);
     return (WIFEXITED(rc) ? WEXITSTATUS(rc) : -1);
 #endif
 }
@@ -917,7 +978,68 @@ bool DeltaExists(const std::shared_ptr<drogon::orm::DbClient> &db, const std::st
 
 std::string ResolveToolPath(const std::string &configured)
 {
-    // 配置成绝对路径就直接用；否则交给 PATH
+    // 配置成绝对路径就直接用
+    std::error_code ec;
+    if (fs::path(configured).is_absolute() && fs::exists(configured, ec) && !ec)
+    {
+        return configured;
+    }
+
+    // 否则在 PATH 里找出绝对路径。
+    // 必须返回绝对路径：调用方会给工具名加引号，而 Windows 的 cmd /c 不认
+    // "\"7z\" x ..." 这种带引号的短名（报「不是内部或外部命令」），
+    // 且 _popen 只读 stdout，错误会全部丢失，表现为「解包失败: 」后面空白。
+    const char *pathEnv = std::getenv("PATH");
+    if (pathEnv == nullptr)
+    {
+        return configured;
+    }
+
+    std::vector<std::string> candidates;
+#ifdef _WIN32
+    candidates.push_back(configured);
+    candidates.push_back(configured + ".exe");
+    candidates.push_back(configured + ".bat");
+    candidates.push_back(configured + ".cmd");
+#else
+    candidates.push_back(configured);
+#endif
+
+    std::string paths(pathEnv);
+    size_t start = 0;
+    while (start <= paths.size())
+    {
+#ifdef _WIN32
+        const size_t end = paths.find(';', start);
+#else
+        const size_t end = paths.find(':', start);
+#endif
+        std::string dir =
+            paths.substr(start, end == std::string::npos ? std::string::npos : end - start);
+        // Windows 的 PATH 里常见带引号的条目（"C:\Program Files\X"），要剥掉
+        while (dir.size() >= 2 && dir.front() == '"' && dir.back() == '"')
+        {
+            dir = dir.substr(1, dir.size() - 2);
+        }
+        if (!dir.empty())
+        {
+            for (const auto &candidate : candidates)
+            {
+                const fs::path full = fs::path(dir) / candidate;
+                ec.clear();
+                if (fs::exists(full, ec) && !ec && !fs::is_directory(full, ec))
+                {
+                    return full.string();
+                }
+            }
+        }
+        if (end == std::string::npos)
+        {
+            break;
+        }
+        start = end + 1;
+    }
+
     return configured;
 }
 
@@ -1004,7 +1126,11 @@ void RunJob(int installerId)
                             output);
         if (rc != 0)
         {
-            FailJob(db, jobId, "解包基线安装器失败: " + output.substr(0, 500));
+            // 带上退出码与命令行：_popen 只收 stdout，cmd 找不到命令时错误在 stderr，
+            // 不打出命令就会出现「解包失败: 」后面空白的不可诊断状态。
+            LOG_ERROR << "解包基线安装器失败 rc=" << rc << " cmd=" << sevenZip << " exe=" << baseExe.string()
+                      << " out=" << output.substr(0, 500);
+            FailJob(db, jobId, "解包基线安装器失败: rc=" + std::to_string(rc) + " " + output.substr(0, 400));
             return;
         }
         rc = RunCommand(NicePrefix() + Quote(sevenZip) + " x -y -o" + Quote(targetRoot.string()) + " " +
@@ -1012,7 +1138,9 @@ void RunJob(int installerId)
                         output);
         if (rc != 0)
         {
-            FailJob(db, jobId, "解包目标安装器失败: " + output.substr(0, 500));
+            LOG_ERROR << "解包目标安装器失败 rc=" << rc << " cmd=" << sevenZip << " exe=" << targetExe.string()
+                      << " out=" << output.substr(0, 500);
+            FailJob(db, jobId, "解包目标安装器失败: rc=" + std::to_string(rc) + " " + output.substr(0, 400));
             return;
         }
 
@@ -1172,8 +1300,12 @@ void RunJob(int installerId)
         makensis += " -V2";
         makensis += " " + Quote("-DSETUP_DIR=" + fs::absolute(deltaDir, ec).string());
         makensis += " -DDELTA_MODE";
-        // 让 NSI 走正斜杠路径分支：容器里 makensis 在 Linux 下不认反斜杠
+        // 让 NSI 走正斜杠路径分支：容器里 makensis 在 Linux 下不认反斜杠。
+        // Windows 上必须不传，否则 NSI 会走正斜杠分支去拼 generated\cad-platforms.nsh，
+        // 在 Windows 上 __FILEDIR__ 是反斜杠，正斜杠拼出的路径找不到文件。
+#ifndef _WIN32
         makensis += " -DLINUX_BUILD";
+#endif
         makensis += " " + Quote("-DDELTA_FROM_VERSION=" + base.version);
         makensis += " " + Quote("-DDELTA_INCLUDE=" + nshPath.string());
         makensis += " " + Quote("-DPRODUCT_SOURCE_DIR_ROOT=" + targetRoot.string());
@@ -1558,7 +1690,11 @@ HttpResult DeltaBuilder::AdminHealth()
     data["assetsOk"] = missing.empty();
     data["assetsMissing"] = missing;
 
-    auto checkTool = [](const std::string &name, const std::string &versionArg, Json::Value &out) {
+    auto checkTool = [](const std::string &configured, const std::string &versionArg,
+                        Json::Value &out) {
+        // 与真正执行时一致：先解析成绝对路径再调用，否则这里会因为
+        // cmd /c 不认带引号的短名而误报 ok
+        const std::string name = ResolveToolPath(configured);
         std::string output;
         const int rc = RunCommand(Quote(name) + " " + versionArg, output);
         out["path"] = name;

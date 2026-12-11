@@ -60,13 +60,13 @@ def test_plus_quota_exceeded(seeded_org, logged_client):
 
 def test_trial_quota_exceeded(seeded_org, logged_client):
     _set_subscription(seeded_org.team_id, "ueaicad", "trial", days=5, is_trial=True)
-    _seed_usage(seeded_org.team_id, seeded_org.admin_id, 200000000)
+    _seed_usage(seeded_org.team_id, seeded_org.admin_id, 50000000)
     client = logged_client(seeded_org.admin_name, seeded_org.admin_password)
 
     body = _chat(client)
     assert body["code"] == -914, body
-    assert body["data"]["quota"]["monthlyTokens"] == 200000000
-    assert body["data"]["quota"]["monthlyCredits"] == 2000
+    assert body["data"]["quota"]["monthlyTokens"] == 50000000
+    assert body["data"]["quota"]["monthlyCredits"] == 500
 
 
 def test_free_tier_quota_exceeded(seeded_org, logged_client):
@@ -91,3 +91,28 @@ def test_pdms_only_ai_denied(seeded_org, logged_client):
     body = _chat(client)
     assert body["code"] == -808, body
     assert "AutoPDMS" in body["msg"], body
+
+def test_usage_endpoint_reports_weighted_credits(seeded_org, logged_client):
+    """顶层 usedCredits 必须按积分单位折算，且与 quota 精度版一致。
+
+    客户端（胶囊/账号中心）优先读顶层字段，若只在 quota 里给整数积分，
+    混用高倍率模型时已用会被整数除法截断，所以这里锁死两条路径的一致性。
+    """
+    _set_subscription(seeded_org.team_id, "ueaicad", "plus")
+    _seed_usage(seeded_org.team_id, seeded_org.admin_id, 400000000)
+    client = logged_client(seeded_org.admin_name, seeded_org.admin_password)
+
+    usage = client._request("GET", "/api/ai/usage", check=False)
+    assert usage["code"] == 0, usage
+    data = usage["data"]
+
+    # 顶层字段对所有账号都下发（厂商/管理员没有 quota 时也能拿到已用）
+    assert data["usedTokens"] >= 400000000
+    assert round(float(data["usedCredits"]), 2) >= 4000.0
+
+    # quota 内的精度版必须与顶层完全一致
+    quota = data["quota"]
+    assert float(quota["usedCredits"]) == float(data["usedCredits"])
+    assert float(quota["remainingCredits"]) == 0.0
+
+    _psql(f"delete from ai_usage_log where team_id = {seeded_org.team_id}")

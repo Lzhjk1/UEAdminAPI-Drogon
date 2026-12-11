@@ -3,6 +3,7 @@
 #include "services/TeamService.h"
 #include "utils/AiCrypto.h"
 #include "utils/ApiErrorCodes.h"
+#include "utils/EnumUserPrivileges.h"
 #include "utils/HttpResult.h"
 
 #include <drogon/HttpClient.h>
@@ -981,36 +982,44 @@ int TokenQuotaForPlan(const std::string &plan, bool trial)
     return 0;
 }
 
-// 模型清单只让厂商侧改：厂商团队的人，或平台超管。
-// 企业自己的管理员（privilege 带 Admin）只能看不能改 —— 清单决定平台上卖哪些模型，
-// 倍率又直接关系到扣多少积分，跟着客户走会把计费弄乱。
-static bool IsVendorSideUser(int userId)
+// 模型清单谁能改：与保存接口 VendorConsoleFilter 同口径 —— 平台超管，或厂商团队的
+// 团队管理员。厂商团队里的普通成员和企业自己的管理员都只能看。
+// 清单决定平台上卖哪些模型，倍率又直接关系到扣多少积分，所以只有能真正落库的人
+// 才给编辑态。判定口径必须和保存接口完全一致，否则会出现「界面给编辑框、点保存 403」
+// 这种前后不一。
+//
+// 与 filters/VendorConsoleFilter.cc 同序：
+//   1) user.privilege 的 Admin 位，或系统角色 super_admin（AdminFilter 的兜底口径）
+//   2) 厂商团队（team.is_vendor）的团队管理员
+static bool CanEditModels(int userId)
 {
     auto db = drogon::app().getDbClient();
+    if (!db)
+    {
+        return false;
+    }
     try
     {
         auto rows = db->execSqlSync(
-            "select ("
-            "  exists(select 1 from team_member tm join team t on t.id = tm.team_id "
-            "         where tm.user_id = $1 and tm.status = 1 and coalesce(t.is_vendor, false)) "
-            "  or exists(select 1 from user_system_role usr join role sr on sr.id = usr.role_id "
-            "            where usr.user_id = $1 and sr.code = 'super_admin')"
-            ") as ok",
-            userId);
-        return !rows.empty() && rows[0]["ok"].as<bool>();
+            "select (((coalesce(u.privilege, 0) & $2::int) <> 0) "
+            "        or exists(select 1 from user_system_role usr "
+            "                   join role sr on sr.id = usr.role_id "
+            "                   where usr.user_id = u.id and sr.code = 'super_admin')) "
+            "       as is_admin "
+            "from \"user\" u where u.id = $1",
+            userId, static_cast<int>(UserPrivileges::Admin));
+        if (!rows.empty() && rows[0]["is_admin"].as<bool>())
+        {
+            return true;
+        }
     }
     catch (const drogon::orm::DrogonDbException &e)
     {
-        LOG_ERROR << "IsVendorSideUser 失败: " << e.base().what();
+        LOG_ERROR << "CanEditModels 查询管理员位失败: " << e.base().what();
         return false;
     }
-}
-
-// 给客户端的可选模型清单 = 厂商在账户中心开放的那些，停用的不下发。
-// 客户端拿到它就照着列，不再按套餐过滤；扣多少积分只由倍率决定。
-bool CanEditModels(int userId)
-{
-    return IsVendorSideUser(userId);
+    // 厂商团队的团队管理员（非管理员成员不放行，与保存接口一致）
+    return TeamService::IsVendorTeamAdmin(userId);
 }
 
 Json::Value AiModelCatalog()

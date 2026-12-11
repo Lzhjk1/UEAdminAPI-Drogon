@@ -582,3 +582,6 @@ uploads/feedback/
 
 # 安装包分片上传临时文件
 uploads/installer-tmp/
+
+# MSVC 构建目录（本机构建产物，勿入库）
+build-win/
