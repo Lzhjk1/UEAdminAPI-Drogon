@@ -525,7 +525,8 @@ Task<HttpResult> AuthService::RegisterByEmail(
     auto dbClientPtr = drogon::app().getDbClient();
     drogon::orm::Mapper<User> mapperUsers(dbClientPtr);
     // 使用同步辅助函数
-    if (co_await CheckIfExist(mapperUsers, Criteria(User::Cols::_name, CompareOperator::EQ, username))) {
+    // 用户名一经使用不得复用：现存账号与已注销台账都要查
+    if (co_await IsUserNameTaken(username)) {
         result.setResult(ApiErrorCode::ApiError_UsernameAlreadyExists);
         co_return result;
     }
@@ -569,7 +570,8 @@ Task<HttpResult> AuthService::RegisterByPhone(
     auto dbClientPtr = drogon::app().getDbClient();
     drogon::orm::Mapper<User> mapperUsers(dbClientPtr);
     // 查重
-    if (co_await CheckIfExist(mapperUsers, Criteria(User::Cols::_name, CompareOperator::EQ, username))) {
+    // 用户名一经使用不得复用：现存账号与已注销台账都要查
+    if (co_await IsUserNameTaken(username)) {
         result.setResult(ApiErrorCode::ApiError_UsernameAlreadyExists);
         co_return result;
     }
@@ -619,7 +621,8 @@ drogon::Task<UEAdminAPI::utils::HttpResult> AuthService::RegisterWithThirdPartyB
     auto dbClientPtr = drogon::app().getDbClient();
     drogon::orm::Mapper<User> mapperUsers(dbClientPtr);
     // 使用同步辅助函数
-    if (co_await CheckIfExist(mapperUsers, Criteria(User::Cols::_name, CompareOperator::EQ, username))) {
+    // 用户名一经使用不得复用：现存账号与已注销台账都要查
+    if (co_await IsUserNameTaken(username)) {
         result.setResult(ApiErrorCode::ApiError_UsernameAlreadyExists);
         co_return result;
     }
@@ -701,7 +704,8 @@ drogon::Task<UEAdminAPI::utils::HttpResult> AuthService::RegisterWithThirdPartyB
     auto dbClientPtr = drogon::app().getDbClient();
     drogon::orm::Mapper<User> mapperUsers(dbClientPtr);
     // 查重
-    if (co_await CheckIfExist(mapperUsers, Criteria(User::Cols::_name, CompareOperator::EQ, username))) {
+    // 用户名一经使用不得复用：现存账号与已注销台账都要查
+    if (co_await IsUserNameTaken(username)) {
         result.setResult(ApiErrorCode::ApiError_UsernameAlreadyExists);
         co_return result;
     }
@@ -1066,6 +1070,41 @@ Task<bool> AuthService::CheckIfExist(drogon::orm::Mapper<User> &mapper, const dr
     co_return found;
 }
 
+Task<bool> AuthService::IsUserNameTaken(const std::string &userName, int excludeUserId) {
+    if (userName.empty()) {
+        co_return false;
+    }
+
+    auto dbClientPtr = drogon::app().getDbClient();
+    if (!dbClientPtr) {
+        co_return false;
+    }
+
+    // 1. 现存账号。改名时排除自己，否则「不改用户名只改昵称」会被自己挡住。
+    try {
+        auto rows = dbClientPtr->execSqlSync(
+            "select 1 from \"user\" where name = $1 and ($2::int = 0 or id <> $2::int) limit 1",
+            userName, excludeUserId);
+        if (!rows.empty()) {
+            co_return true;
+        }
+    } catch (const drogon::orm::DrogonDbException &e) {
+        LOG_ERROR << "IsUserNameTaken 查询 user 失败 name=" << userName << ": " << e.base().what();
+        // 查不动时按「已占用」处理：宁可让用户换个名字，也不能放行重名。
+        co_return true;
+    }
+
+    // 2. 已注销账号的台账。用户名一经使用不再释放，这里命中即视为占用。
+    try {
+        auto rows = dbClientPtr->execSqlSync(
+            "select 1 from user_deleted where name = $1 limit 1", userName);
+        co_return !rows.empty();
+    } catch (const drogon::orm::DrogonDbException &e) {
+        LOG_ERROR << "IsUserNameTaken 查询 user_deleted 失败 name=" << userName << ": " << e.base().what();
+        co_return true;
+    }
+}
+
 drogon::Task<UEAdminAPI::utils::HttpResult> AuthService::UpdateNickname(
     int userId,
     const std::string &nickname)
@@ -1212,13 +1251,11 @@ drogon::Task<UEAdminAPI::utils::HttpResult> AuthService::UpdateUserInfo(
             result.setResult(ApiErrorCode::ApiError_InvalidUsernameFormat);
             co_return result;
         }
-        try {
-            // 检查用户名唯一性 (排除自己)
-            mapperUser.findOne(Criteria(User::Cols::_name, CompareOperator::EQ, newName) &&
-                               Criteria(User::Cols::_id, CompareOperator::NE, userId));
+        // 用户名一经使用不得复用（含已注销台账），排除自己
+        if (co_await IsUserNameTaken(newName, userId)) {
             result.setResult(ApiErrorCode::ApiError_UsernameAlreadyExists);
             co_return result;
-        } catch (...) {}
+        }
         user.setName(newName);
     }
 
@@ -1373,6 +1410,95 @@ drogon::Task<UEAdminAPI::utils::HttpResult> AuthService::DeleteUserForce(int use
     try {
         mapperToken.deleteBy(Criteria(UserFlashtoken::Cols::_user_id, CompareOperator::EQ, userId));
     } catch (...) {
+    }
+
+    // 注销前先解开「用户 → 团队」这组关联。
+    // 注册时会自动开个人团队（ProvisionPersonalTeam 写 team / team_member / user_balance），
+    // 这三张表对 user 的外键都是 NO ACTION，不清掉就会把 delete from "user" 挡回去，
+    // 表现为注销返回 -310 删除失败。财务凭证（payment_order / invoice_request /
+    // payment_refund / balance_txn）不在这里清：那是账目，删了就对不上账，
+    // 有交易记录的账号应当拒绝注销而不是悄悄抹掉流水。
+    {
+        // 有财务流水的账号不允许注销，避免把账目挂空。
+        // review_by 也算：审核过退款的人一旦删掉，退款单上「谁审的」就断了。
+        bool hasBilling = false;
+        try {
+            auto rows = dbClientPtr->execSqlSync(
+                "select 1 from payment_order where user_id = $1 "
+                "union all select 1 from invoice_request where user_id = $1 "
+                "union all select 1 from payment_refund where user_id = $1 or review_by = $1 "
+                "union all select 1 from balance_txn where user_id = $1 limit 1",
+                userId);
+            hasBilling = !rows.empty();
+        } catch (const drogon::orm::DrogonDbException &e) {
+            LOG_ERROR << "注销前检查财务流水失败 userId=" << userId << ": " << e.base().what();
+            result.setResult(ApiErrorCode::ApiError_UserDeletionFailure, "检查账号账目失败，请稍后重试");
+            co_return result;
+        }
+        if (hasBilling) {
+            result.setResult(ApiErrorCode::ApiError_UserDeletionFailure,
+                             "该账号存在订单、发票或退款记录，不能直接注销");
+            co_return result;
+        }
+
+        try {
+            // 先把所有校验跑完：命中任何一条就直接返回，不留任何半截删除。
+            // 自己是所有者的团队：个人团队整条拆掉（含成员、订阅、功能授权、增值包）；
+            // 非个人团队不能删（别人的团队还在用），转交所有者也不该由注销流程决定，
+            // 这种情况直接拒绝，让人先在团队里处理完再来注销。
+            auto ownedTeams = dbClientPtr->execSqlSync(
+                "select id, is_personal from team where owner_user_id = $1", userId);
+
+            std::vector<int> personalTeamIds;
+            for (const auto &row : ownedTeams) {
+                const int teamId = row["id"].as<int>();
+                if (!row["is_personal"].as<bool>()) {
+                    result.setResult(ApiErrorCode::ApiError_UserDeletionFailure,
+                                     "该账号是团队所有者，请先转让团队或解散团队后再注销");
+                    co_return result;
+                }
+                // 团队上的订单/发票同样属于账目，前面按 user_id 查过一遍，
+                // 这里再按 team_id 兜一次，避免别人代付的单子被顺手删掉。
+                auto teamBilling = dbClientPtr->execSqlSync(
+                    "select 1 from payment_order where team_id = $1 "
+                    "union all select 1 from invoice_request where team_id = $1 limit 1", teamId);
+                if (!teamBilling.empty()) {
+                    result.setResult(ApiErrorCode::ApiError_UserDeletionFailure,
+                                     "该账号的个人团队存在订单或发票记录，不能直接注销");
+                    co_return result;
+                }
+                personalTeamIds.push_back(teamId);
+            }
+
+            // 删除按「子表 → 主表」顺序执行；校验已在上面全部做完，
+            // 这里不会再中途返回，因此不需要事务包裹。
+            // （不用 drogon::orm::Transaction：它的 SQL 排在事件循环上，
+            //  而本函数跑在同一个循环里，execSqlSync 会等自己，直接死锁。）
+            for (const int teamId : personalTeamIds) {
+                dbClientPtr->execSqlSync(
+                    "delete from team_member_role where team_member_id in "
+                    "(select id from team_member where team_id = $1)", teamId);
+                dbClientPtr->execSqlSync("delete from team_member where team_id = $1", teamId);
+                dbClientPtr->execSqlSync("delete from team_subscription where team_id = $1", teamId);
+                dbClientPtr->execSqlSync("delete from team_feature_auth where team_id = $1", teamId);
+                dbClientPtr->execSqlSync("delete from team_addon where team_id = $1", teamId);
+                dbClientPtr->execSqlSync("delete from team_ai_provider where team_id = $1", teamId);
+                dbClientPtr->execSqlSync("delete from team where id = $1", teamId);
+            }
+
+            // 残留的成员关系（被别人的团队邀请过）
+            dbClientPtr->execSqlSync(
+                "delete from team_member_role where team_member_id in "
+                "(select id from team_member where user_id = $1)", userId);
+            dbClientPtr->execSqlSync("delete from team_member where user_id = $1", userId);
+            dbClientPtr->execSqlSync("delete from user_balance where user_id = $1", userId);
+            dbClientPtr->execSqlSync("delete from user_feature_auth where user_id = $1", userId);
+            dbClientPtr->execSqlSync("delete from user_system_role where user_id = $1", userId);
+        } catch (const drogon::orm::DrogonDbException &e) {
+            LOG_ERROR << "注销前清理团队/权限关联失败 userId=" << userId << ": " << e.base().what();
+            result.setResult(ApiErrorCode::ApiError_UserDeletionFailure);
+            co_return result;
+        }
     }
 
     bool deleted = false;

@@ -1117,8 +1117,10 @@ HttpResult TeamService::CreateMemberInTeam(int operatorUserId,
             return result;
         }
 
-        auto existRows = db->execSqlSync("select 1 from \"user\" where name = $1", userName);
-        if (!existRows.empty())
+        // 用户名一经使用不得复用：现存账号与已注销台账都要查
+        if (db->execSqlSync("select 1 from \"user\" where name = $1 "
+                            "union all select 1 from user_deleted where name = $1 limit 1",
+                            userName).size() > 0)
         {
             result.setResult(ApiErrorCode::ApiError_UsernameAlreadyExists);
             return result;

@@ -246,4 +246,17 @@ public:
     
     // 辅助函数：检查字段是否存在 (简化查重逻辑)
     drogon::Task<bool> CheckIfExist(drogon::orm::Mapper<drogon_model::UEAdminAPI::User>& mapper, const drogon::orm::Criteria& criteria);
+
+    /**
+     * @brief 用户名是否已被占用（含已注销的历史账号）
+     *
+     * 用户名一经使用不得复用：注销是物理删除，user 行没了，但身份备份留在
+     * user_deleted 里。只查 user 表会让删掉的用户名被新账号注册走，历史工单、
+     * GitLab 账号、审计日志里的用户名就指向了另一个人。所以这里两张表一起查。
+     *
+     * @param userName 待检查的用户名
+     * @param excludeUserId 改名场景传入自己的 id，避免把自己算成占用
+     * @return true 表示已被占用
+     */
+    static drogon::Task<bool> IsUserNameTaken(const std::string &userName, int excludeUserId = 0);
 };
