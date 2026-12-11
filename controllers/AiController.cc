@@ -50,6 +50,16 @@ HttpResponsePtr JsonResponse(const HttpResult &result)
     return resp;
 }
 
+// 配置里声明的一个可选用模型。Id 是真正发给上游的模型名，Name 给用户看，
+// Multiplier 是积分倍率（1.0 = 标准），Note 是一句话说明。
+struct AiModelDef
+{
+    std::string id;
+    std::string name;
+    std::string note;
+    double multiplier = 1.0;
+};
+
 struct AiConfig
 {
     bool enabled = true;
@@ -58,6 +68,8 @@ struct AiConfig
     std::string model;
     double timeoutSec = 180.0;
     int maxTokens = 0;
+    // 客户端可选的模型清单，来自配置文件 AI.Models；空表示没配，按两档回落。
+    std::vector<AiModelDef> models;
 };
 
 std::string EnvString(const char *name)
@@ -79,6 +91,34 @@ AiConfig LoadAiConfig()
         config.model = ai.get("Model", "").asString();
         config.timeoutSec = ai.get("TimeoutSec", 180).asDouble();
         config.maxTokens = ai.get("MaxTokens", 0).asInt();
+        // 模型清单只在配置文件里维护：加一个模型改这里就够了，不用动数据库。
+        if (ai.isMember("Models") && ai["Models"].isArray())
+        {
+            for (const auto &item : ai["Models"])
+            {
+                if (!item.isObject()) continue;
+                AiModelDef def;
+                def.id = item.get("Id", "").asString();
+                if (def.id.empty()) continue;
+                def.name = item.get("Name", def.id).asString();
+                def.note = item.get("Note", "").asString();
+                // Multiplier 可以省：省了就去 ModelMultipliers 里按 id 查，
+                // 两边都配才用显式值，避免清单和倍率表各写一份对不上。
+                if (item.isMember("Multiplier") && item["Multiplier"].isNumeric())
+                {
+                    def.multiplier = item["Multiplier"].asDouble();
+                }
+                else if (ai.isMember("ModelMultipliers") &&
+                         ai["ModelMultipliers"].isObject() &&
+                         ai["ModelMultipliers"].isMember(def.id) &&
+                         ai["ModelMultipliers"][def.id].isNumeric())
+                {
+                    def.multiplier = ai["ModelMultipliers"][def.id].asDouble();
+                }
+                if (def.multiplier <= 0.0) def.multiplier = 1.0;
+                config.models.push_back(def);
+            }
+        }
     }
 
     // 部署侧可用环境变量覆盖，密钥不必写进配置文件；测试也用同一入口。
@@ -820,8 +860,61 @@ int TokenQuotaForPlan(const std::string &plan, bool trial)
     return 0;
 }
 
+// 给客户端的可选模型清单。配置文件写了 Models 就用它；没写就从现成的两档
+// 拼一份并去重，保证老部署也返回非空。永远不含 Key 之类的服务端配置。
+Json::Value AiModelCatalog()
+{
+    Json::Value list(Json::arrayValue);
+    const auto config = LoadAiConfig();
+    if (!config.models.empty())
+    {
+        for (const auto &def : config.models)
+        {
+            Json::Value item;
+            item["id"] = def.id;
+            item["name"] = def.name.empty() ? def.id : def.name;
+            item["note"] = def.note;
+            item["multiplier"] = def.multiplier;
+            list.append(item);
+        }
+        return list;
+    }
+    const auto settings = LoadAiSettings();
+    std::vector<std::string> seen;
+    const auto push = [&list, &seen](const std::string &id,
+                                     const std::string &label,
+                                     double multiplier)
+    {
+        if (id.empty()) return;
+        if (std::find(seen.begin(), seen.end(), id) != seen.end()) return;
+        seen.push_back(id);
+        Json::Value item;
+        item["id"] = id;
+        item["name"] = label.empty() ? id : label;
+        item["note"] = "";
+        item["multiplier"] = std::max(0.1, multiplier);
+        list.append(item);
+    };
+    push(settings.standard.model, "标准模型", settings.standard.multiplier);
+    push(settings.flagship.model, "旗舰模型", settings.flagship.multiplier);
+    return list;
+}
+
 double ModelMultiplierFor(const std::string &model)
 {
+    // 配置文件里的模型清单优先：清单里显式写了倍率就以它为准，
+    // 这样加一个模型只需要改 config.yaml，不用动库里的两档配置。
+    if (!model.empty())
+    {
+        const auto catalog = LoadAiConfig();
+        for (const auto &def : catalog.models)
+        {
+            if (model == def.id)
+            {
+                return std::max(0.1, def.multiplier);
+            }
+        }
+    }
     const auto settings = LoadAiSettings();
     if (!model.empty() && model == settings.standard.model)
     {
@@ -1086,6 +1179,28 @@ Task<HttpResponsePtr> AiController::chat(HttpRequestPtr req)
     {
         preferredTier = (*body)["modelTier"].asString();
     }
+    // 客户端也可以直接点一个具体模型（来自 /api/ai/models 的清单）。给了就用它，
+    // 不再按档位去挑；但只认清单里列出来的，防止客户端塞任意模型名绕过计费。
+    std::string preferredModel;
+    if ((*body).isMember("model") && (*body)["model"].isString())
+    {
+        const std::string requested = (*body)["model"].asString();
+        if (!requested.empty())
+        {
+            const bool inCatalog =
+                std::any_of(config.models.begin(), config.models.end(),
+                            [&requested](const AiModelDef &def)
+                            { return def.id == requested; });
+            // 没配清单（老部署）时按两档的模型名放行，其余一律忽略。
+            const bool inTiers =
+                requested == settings.standard.model ||
+                requested == settings.flagship.model;
+            if (inCatalog || (config.models.empty() && inTiers))
+            {
+                preferredModel = requested;
+            }
+        }
+    }
     const std::string tier =
         AiTierForPlan(settings, plan, access.isTrial, preferredTier);
     int teamLimit = settings.teamConcurrency.count(plan)
@@ -1154,7 +1269,9 @@ Task<HttpResponsePtr> AiController::chat(HttpRequestPtr req)
     for (const auto &upstreamConfig : upstreams)
     {
         const std::string model =
-            AiModelForTier(upstreamConfig, settings, tier, config.model);
+            preferredModel.empty()
+                ? AiModelForTier(upstreamConfig, settings, tier, config.model)
+                : preferredModel;
         if (model.empty())
         {
             lastMessage = "上游未配置模型";
@@ -1231,6 +1348,20 @@ Task<HttpResponsePtr> AiController::chat(HttpRequestPtr req)
 
     result.setResult(ApiError_AiProviderError,
                      lastMessage.empty() ? "AI 模型调用失败" : lastMessage);
+    co_return JsonResponse(result);
+}
+
+// 客户端拉可选模型清单：不按套餐过滤，用户想用哪个自己选，倍率照实扣。
+Task<HttpResponsePtr> AiController::models(HttpRequestPtr req)
+{
+    HttpResult result;
+    if (CurrentUserId(req) < 0)
+    {
+        result.setResult(ApiError_TokenInvalidOrExpired);
+        co_return JsonResponse(result);
+    }
+    result.jsondata["models"] = AiModelCatalog();
+    result.setResult(ApiError_Success);
     co_return JsonResponse(result);
 }
 

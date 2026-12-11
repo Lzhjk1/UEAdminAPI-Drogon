@@ -89,6 +89,19 @@ custom_config:
       hy4-pro: 10.0
       deepseek-v4-pro: 10.0
     DefaultModelMultiplier: 1.0
+    # 客户端可选的模型清单：/api/ai/models 按这里返回，用户在输入框里点选。
+    # 加一个模型就在这里加一条，不用动数据库、也不受套餐限制。
+    # Id 必须是上游支持的 model id；Multiplier 可省，省了就按上面的
+    # ModelMultipliers 查。整段不写时，客户端按数据库里的两档（标准/旗舰）回落。
+    # Models:
+    #   - Id: hy4-flash
+    #     Name: 混元 4 Flash
+    #     Note: 日常问答与出图
+    #     Multiplier: 1.0
+    #   - Id: deepseek-v4-pro
+    #     Name: DeepSeek V4 Pro
+    #     Note: 复杂推理与长流程
+    #     Multiplier: 10.0
 
   # 云工程：客户端凭预签名 URL 直传/直下存储服务，文件本体不经过业务服务器。
   # Driver=cos 用于生产；Driver=local 仅用于开发/私有部署（落盘到 LocalStoreDir）。
