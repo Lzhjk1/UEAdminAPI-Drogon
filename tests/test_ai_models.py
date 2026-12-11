@@ -23,8 +23,18 @@ CONFIG = ROOT / "config.yaml"
 
 
 def _binary() -> Path | None:
-    for candidate in (ROOT / "build" / "UEAdminAPI_drogon",
-                      ROOT / "build-win" / "Release" / "UEAdminAPI_drogon.exe"):
+    """挑一个能在当前平台直接跑起来的后端二进制。
+
+    build/ 是 WSL 里 CMake 配出来的 Linux ELF，build-win/ 是 MSVC 的 exe。
+    两个目录都是 .gitignore 的本地产物，同一台机器上可能同时存在；
+    在 Windows 上若先命中 ELF，Popen 会以 WinError 193 失败，
+    所以这里按平台给候选排序，而不是按目录名硬排。
+    """
+    linux_build = ROOT / "build" / "UEAdminAPI_drogon"
+    windows_build = ROOT / "build-win" / "Release" / "UEAdminAPI_drogon.exe"
+    candidates = ((windows_build, linux_build) if os.name == "nt"
+                  else (linux_build, windows_build))
+    for candidate in candidates:
         if candidate.is_file():
             return candidate
     return None

@@ -200,11 +200,11 @@ std::string ProviderMessage(const Json::Value &payload)
 
 // ---------------------------------------------------------------- AI 服务设置
 
+// 老数据兼容壳：只在解析历史 ai_setting.data 时读一次 model 字段，
+// 档位（标准/旗舰）这个概念已经不对外存在了。
 struct AiTier
 {
     std::string model;
-    double multiplier = 1.0;
-    std::vector<std::string> plans;
 };
 
 struct AiModelEntry
@@ -212,14 +212,20 @@ struct AiModelEntry
     std::string id;
     std::string name;
     std::string note;
+    // price 是上游结算的综合单价（元 / 百万 tokens），倍率由它折算，
+    // 不再让人手填倍率——手填的倍率和上游实际扣费对不上，月底对账才发现。
+    double price = 0.0;
     double multiplier = 1.0;
     bool enabled = true;
 };
 
 struct AiSettings
 {
+    // 老数据兼容：只在解析历史 tiers.standard.model 时用到，读完即转成
+    // defaultModel。新逻辑一律走 defaultModel —— 模型不再分档。
     AiTier standard;
-    AiTier flagship;
+    // 客户端没指定模型时用哪一个；空则由调用方回落到配置文件的 model。
+    std::string defaultModel;
     std::vector<AiModelEntry> models;
     int globalConcurrency = 32;
     std::map<std::string, int> teamConcurrency;
@@ -228,16 +234,26 @@ struct AiSettings
     std::vector<int> alertThresholds{70, 85, 95};
 };
 
+// 积分基准单价：1 积分 = 10 万 tokens，基准模型 2 元 / 百万 tokens，
+// 所以 2.00 元 / M 正好是 1 倍积分。上游单价除以它得到倍率。
+constexpr double kAiBasePricePerMillion = 2.00;
+
+double AiMultiplierFromPrice(double price)
+{
+    if (price <= 0.0)
+    {
+        return 1.0;
+    }
+    // 保留一位小数，避免 4.8 / 2 = 2.3999999 这种值显示成 2.3999999。
+    const double raw = price / kAiBasePricePerMillion;
+    return std::round(raw * 10.0) / 10.0;
+}
+
 AiSettings DefaultAiSettings()
 {
     AiSettings settings;
     const auto config = LoadAiConfig();
-    settings.standard.model = config.model;
-    settings.standard.multiplier = 1.0;
-    settings.standard.plans = {"free", "plus", "trial", "legacy", "pro", "max"};
-    settings.flagship.model = config.model;
-    settings.flagship.multiplier = 10.0;
-    settings.flagship.plans = {"pro", "max"};
+    settings.defaultModel = config.model;
     settings.teamConcurrency = {{"free", 1}, {"trial", 4}, {"plus", 4},
                                 {"pro", 8}, {"max", 16}};
     return settings;
@@ -291,9 +307,28 @@ std::vector<AiModelEntry> ParseModelEntries(const Json::Value &array)
         {
             entry.note = item["note"].asString();
         }
-        if (item.isMember("multiplier") && item["multiplier"].isNumeric())
+        // price 优先：给了单价就按单价折算倍率，忽略手填的 multiplier。
+        if (item.isMember("price") && item["price"].isNumeric())
         {
-            entry.multiplier = std::clamp(item["multiplier"].asDouble(), 0.1, 100.0);
+            const double price =
+                std::clamp(item["price"].asDouble(), 0.0, 200.0);
+            if (price > 0.0)
+            {
+                entry.price = price;
+                entry.multiplier = AiMultiplierFromPrice(price);
+            }
+        }
+        // 倍率不接受外部指定：它只是「单价 ÷ 基准价」的折算结果。
+        // 计费口径必须由单价唯一决定，否则调用方把 multiplier 改成 0.1 就能按
+        // 1/10 扣积分。老客户端只传 multiplier 时，仅用它反推单价，再按单价
+        // 重新折算，保证倍率与单价永远一致、且倍率不可被独立篡改。
+        if (item.isMember("multiplier") && item["multiplier"].isNumeric() &&
+            entry.price <= 0.0)
+        {
+            const double legacy =
+                std::clamp(item["multiplier"].asDouble(), 0.1, 100.0);
+            entry.price = legacy * kAiBasePricePerMillion;
+            entry.multiplier = AiMultiplierFromPrice(entry.price);
         }
         if (item.isMember("enabled") && item["enabled"].isBool())
         {
@@ -311,38 +346,25 @@ AiSettings ParseAiSettings(const Json::Value &data)
     {
         return settings;
     }
+    if (data.isMember("defaultModel") && data["defaultModel"].isString())
+    {
+        settings.defaultModel = data["defaultModel"].asString();
+    }
     if (data.isMember("tiers") && data["tiers"].isObject())
     {
+        // 只做兼容读：老版本存的是两档模型名，档位本身已废弃，
+        // 这里把 standard.model 当成默认模型接过来，倍率/套餐清单一律忽略。
         const auto &tiers = data["tiers"];
         if (tiers.isMember("standard") && tiers["standard"].isObject())
         {
             const auto &tier = tiers["standard"];
             if (tier.isMember("model") && tier["model"].isString())
             {
-                settings.standard.model = tier["model"].asString();
+                if (settings.defaultModel.empty())
+                {
+                    settings.defaultModel = tier["model"].asString();
+                }
             }
-            if (tier.isMember("multiplier") && tier["multiplier"].isNumeric())
-            {
-                settings.standard.multiplier =
-                    std::clamp(tier["multiplier"].asDouble(), 0.1, 10.0);
-            }
-            settings.standard.plans =
-                StringArray(tier["plans"], settings.standard.plans);
-        }
-        if (tiers.isMember("flagship") && tiers["flagship"].isObject())
-        {
-            const auto &tier = tiers["flagship"];
-            if (tier.isMember("model") && tier["model"].isString())
-            {
-                settings.flagship.model = tier["model"].asString();
-            }
-            if (tier.isMember("multiplier") && tier["multiplier"].isNumeric())
-            {
-                settings.flagship.multiplier =
-                    std::clamp(tier["multiplier"].asDouble(), 0.1, 10.0);
-            }
-            settings.flagship.plans =
-                StringArray(tier["plans"], settings.flagship.plans);
         }
     }
     if (data.isMember("models") && data["models"].isArray())
@@ -403,23 +425,9 @@ AiSettings ParseAiSettings(const Json::Value &data)
 
 Json::Value AiSettingsToJson(const AiSettings &settings)
 {
+    // 不再下发 tiers：模型不分档，客户端只认 defaultModel + models 清单。
     Json::Value data;
-    data["tiers"]["standard"]["model"] = settings.standard.model;
-    data["tiers"]["standard"]["multiplier"] = settings.standard.multiplier;
-    Json::Value standardPlans(Json::arrayValue);
-    for (const auto &plan : settings.standard.plans)
-    {
-        standardPlans.append(plan);
-    }
-    data["tiers"]["standard"]["plans"] = standardPlans;
-    data["tiers"]["flagship"]["model"] = settings.flagship.model;
-    data["tiers"]["flagship"]["multiplier"] = settings.flagship.multiplier;
-    Json::Value flagshipPlans(Json::arrayValue);
-    for (const auto &plan : settings.flagship.plans)
-    {
-        flagshipPlans.append(plan);
-    }
-    data["tiers"]["flagship"]["plans"] = flagshipPlans;
+    data["defaultModel"] = settings.defaultModel;
     data["concurrency"]["global"] = settings.globalConcurrency;
     for (const auto &[plan, limit] : settings.teamConcurrency)
     {
@@ -440,11 +448,13 @@ Json::Value AiSettingsToJson(const AiSettings &settings)
         item["id"] = entry.id;
         item["name"] = entry.name;
         item["note"] = entry.note;
+        item["price"] = entry.price;
         item["multiplier"] = entry.multiplier;
         item["enabled"] = entry.enabled;
         modelArray.append(item);
     }
     data["models"] = modelArray;
+    data["basePricePerMillion"] = kAiBasePricePerMillion;
     return data;
 }
 
@@ -511,52 +521,86 @@ struct AiUpstream
     bool enabled = true;
     long long monthlyBudget = 0;
     bool byok = false;
+    // 该上游能承载的 model id；空表示沿用 modelStandard / modelFlagship。
+    std::vector<std::string> supportedModels;
+
+    bool supports(const std::string &model) const
+    {
+        if (supportedModels.empty())
+        {
+            return true;
+        }
+        return std::find(supportedModels.begin(), supportedModels.end(), model) !=
+               supportedModels.end();
+    }
 };
 
-std::string AiTierForPlan(const AiSettings &settings, const std::string &plan,
-                          bool trial, const std::string &preferred = {})
+std::string AiDefaultModelFor(const AiUpstream &upstream,
+                              const AiSettings &settings,
+                              const std::string &fallback)
 {
-    if (trial)
-    {
-        return "standard";
-    }
-    // standard.plans / flagship.plans 都是「该套餐能用哪些档位」的清单，
-    // 不再是谁优先的问题：重套餐默认走标准模型省钱，要用旗舰得显式选。
-    const auto canUse = [&plan](const std::vector<std::string> &plans)
-    {
-        return std::find(plans.begin(), plans.end(), plan) != plans.end();
-    };
-    const bool standardOk = canUse(settings.standard.plans);
-    const bool flagshipOk = canUse(settings.flagship.plans);
-    if (preferred == "flagship" && flagshipOk)
-    {
-        return "flagship";
-    }
-    if (preferred == "standard" && standardOk)
-    {
-        return "standard";
-    }
-    // 没说或者无权用所选档位：默认标准，实在没标准权限再给旗舰
-    if (standardOk)
-    {
-        return "standard";
-    }
-    return flagshipOk ? "flagship" : "standard";
-}
-
-std::string AiModelForTier(const AiUpstream &upstream,
-                           const AiSettings &settings,
-                           const std::string &tier,
-                           const std::string &fallback)
-{
-    std::string model = tier == "flagship" ? upstream.modelFlagship
-                                           : upstream.modelStandard;
+    // 客户端没指定模型时的落点：库里的默认模型 > 上游自带的 model_standard
+    // （老字段，仍可能存着值）> 配置文件 model。
+    std::string model = settings.defaultModel;
     if (model.empty())
     {
-        model = tier == "flagship" ? settings.flagship.model
-                                   : settings.standard.model;
+        model = upstream.modelStandard;
     }
-    return model.empty() ? fallback : model;
+    if (model.empty())
+    {
+        model = fallback;
+    }
+    // 上游声明了自己能承载的模型时，只有该模型在清单里才走它；
+    // 否则退到这个上游声明列表的第一个，避免把不支持的模型名发过去。
+    if (!upstream.supportedModels.empty() &&
+        std::find(upstream.supportedModels.begin(), upstream.supportedModels.end(),
+                  model) == upstream.supportedModels.end())
+    {
+        model = upstream.supportedModels.front();
+    }
+    return model;
+}
+
+std::vector<std::string> ParseModelIds(const std::string &text)
+{
+    std::vector<std::string> out;
+    Json::Value data;
+    if (text.empty() || !ParseJson(text, data) || !data.isArray())
+    {
+        return out;
+    }
+    for (const auto &item : data)
+    {
+        if (!item.isString())
+        {
+            continue;
+        }
+        const std::string id = item.asString();
+        if (id.empty())
+        {
+            continue;
+        }
+        if (std::find(out.begin(), out.end(), id) == out.end())
+        {
+            out.push_back(id);
+        }
+    }
+    return out;
+}
+
+std::string ModelIdsToJson(const std::vector<std::string> &ids)
+{
+    Json::Value array(Json::arrayValue);
+    for (const auto &id : ids)
+    {
+        if (!id.empty())
+        {
+            array.append(id);
+        }
+    }
+    Json::StreamWriterBuilder builder;
+    builder["indentation"] = "";
+    return Json::writeString(builder, array);
 }
 
 std::vector<AiUpstream> PlatformUpstreamsFromDb(std::string &error)
@@ -574,7 +618,8 @@ std::vector<AiUpstream> PlatformUpstreamsFromDb(std::string &error)
     {
         auto rows = db->execSqlSync(
             "select id, name, kind, base_url, api_key_enc, key_hint, "
-            "       model_standard, model_flagship, priority, enabled, monthly_budget "
+            "       model_standard, model_flagship, priority, enabled, monthly_budget, "
+            "       supported_models::text as supported_models "
             "from ai_upstream where enabled = true order by priority, id");
         for (const auto &row : rows)
         {
@@ -588,6 +633,9 @@ std::vector<AiUpstream> PlatformUpstreamsFromDb(std::string &error)
                                          ? "" : row["model_standard"].as<std::string>();
             upstream.modelFlagship = row["model_flagship"].isNull()
                                          ? "" : row["model_flagship"].as<std::string>();
+            upstream.supportedModels = ParseModelIds(
+                row["supported_models"].isNull()
+                    ? "" : row["supported_models"].as<std::string>());
             upstream.priority = row["priority"].as<int>();
             upstream.enabled = row["enabled"].as<bool>();
             upstream.monthlyBudget = row["monthly_budget"].as<long long>();
@@ -635,7 +683,8 @@ std::vector<AiUpstream> LoadAiUpstreams(int teamId, std::string &error)
             {
                 auto rows = db->execSqlSync(
                     "select team_id, name, base_url, api_key_enc, key_hint, "
-                    "       model_standard, model_flagship, enabled "
+                    "       model_standard, model_flagship, enabled, "
+                    "       supported_models::text as supported_models "
                     "from team_ai_provider where team_id = $1 and enabled = true",
                     teamId);
                 if (!rows.empty())
@@ -661,6 +710,9 @@ std::vector<AiUpstream> LoadAiUpstreams(int teamId, std::string &error)
                                                  ? "" : rows[0]["model_standard"].as<std::string>();
                     upstream.modelFlagship = rows[0]["model_flagship"].isNull()
                                                  ? "" : rows[0]["model_flagship"].as<std::string>();
+                    upstream.supportedModels = ParseModelIds(
+                        rows[0]["supported_models"].isNull()
+                            ? "" : rows[0]["supported_models"].as<std::string>());
                     upstream.enabled = rows[0]["enabled"].as<bool>();
                     const std::string stored = rows[0]["api_key_enc"].as<std::string>();
                     if (!DecryptAiKey(stored, secret, upstream.apiKey) ||
@@ -912,7 +964,7 @@ int TokenQuotaForPlan(const std::string &plan, bool trial)
     }
     if (key == "trial")
     {
-        return 200000000;
+        return 50000000;
     }
     if (key == "plus")
     {
@@ -954,8 +1006,8 @@ static bool IsVendorSideUser(int userId)
     }
 }
 
-// 给客户端的可选模型清单。配置文件写了 Models 就用它；没写就从现成的两档
-// 拼一份并去重，保证老部署也返回非空。永远不含 Key 之类的服务端配置。
+// 给客户端的可选模型清单 = 厂商在账户中心开放的那些，停用的不下发。
+// 客户端拿到它就照着列，不再按套餐过滤；扣多少积分只由倍率决定。
 bool CanEditModels(int userId)
 {
     return IsVendorSideUser(userId);
@@ -965,7 +1017,7 @@ Json::Value AiModelCatalog()
 {
     Json::Value list(Json::arrayValue);
     const auto settings = LoadAiSettings();
-    // 客户端设置页维护的清单优先；停用的不下发。
+    // 厂商维护的开放清单优先；停用的不下发。
     if (!settings.models.empty())
     {
         for (const auto &entry : settings.models)
@@ -978,6 +1030,7 @@ Json::Value AiModelCatalog()
             item["id"] = entry.id;
             item["name"] = entry.name.empty() ? entry.id : entry.name;
             item["note"] = entry.note;
+            item["price"] = entry.price;
             item["multiplier"] = std::max(0.1, entry.multiplier);
             list.append(item);
         }
@@ -992,6 +1045,7 @@ Json::Value AiModelCatalog()
             item["id"] = def.id;
             item["name"] = def.name.empty() ? def.id : def.name;
             item["note"] = def.note;
+            item["price"] = def.multiplier * kAiBasePricePerMillion;
             item["multiplier"] = def.multiplier;
             list.append(item);
         }
@@ -1009,11 +1063,14 @@ Json::Value AiModelCatalog()
         item["id"] = id;
         item["name"] = label.empty() ? id : label;
         item["note"] = "";
+        item["price"] = std::max(0.1, multiplier) * kAiBasePricePerMillion;
         item["multiplier"] = std::max(0.1, multiplier);
         list.append(item);
     };
-    push(settings.standard.model, "标准模型", settings.standard.multiplier);
-    push(settings.flagship.model, "旗舰模型", settings.flagship.multiplier);
+    // 兜底：既没开放清单也没配置模型清单的老部署，只给一个默认模型。
+    const std::string defaultId =
+        settings.defaultModel.empty() ? config.model : settings.defaultModel;
+    push(defaultId, "默认模型", 1.0);
     return list;
 }
 
@@ -1042,14 +1099,7 @@ double ModelMultiplierFor(const std::string &model)
             }
         }
     }
-    if (!model.empty() && model == settings.standard.model)
-    {
-        return std::max(0.1, settings.standard.multiplier);
-    }
-    if (!model.empty() && model == settings.flagship.model)
-    {
-        return std::max(0.1, settings.flagship.multiplier);
-    }
+    // 老部署可能只在两档字段里存过默认模型，这里只做兼容，倍率不再按档取。
     const auto custom = drogon::app().getCustomConfig();
     if (custom.isMember("AI") && custom["AI"].isObject())
     {
@@ -1069,6 +1119,9 @@ double ModelMultiplierFor(const std::string &model)
     }
     return 1.0;
 }
+
+// 1 积分 = 10 万 tokens；与 Studio 前端 credits.js 的 UNIT 必须一致。
+constexpr double kCreditsUnit = 100000.0;
 
 long long MonthlyTeamTokens(int userId)
 {
@@ -1299,36 +1352,39 @@ Task<HttpResponsePtr> AiController::chat(HttpRequestPtr req)
     const int teamId = TeamIdForUser(userId);
     const int gateKey = AiGateKey(teamId, userId);
     const std::string plan = access.plan.empty() ? "free" : access.plan;
-    // 用户可在请求里显式选档位（standard / flagship）；不传就按默认走标准模型
-    std::string preferredTier;
-    if ((*body).isMember("modelTier") && (*body)["modelTier"].isString())
-    {
-        preferredTier = (*body)["modelTier"].asString();
-    }
-    // 客户端也可以直接点一个具体模型（来自 /api/ai/models 的清单）。给了就用它，
-    // 不再按档位去挑；但只认清单里列出来的，防止客户端塞任意模型名绕过计费。
+    // 模型不再分档：客户端要么直接点一个具体模型（来自 /api/ai/models 的
+    // 开放清单），要么什么都不传走 defaultModel。modelTier 是老客户端的字段，
+    // 留着接收只是为了不报错，值已经没人看了。
+    // 给了具体模型就用它，但只认清单里已开放的，防止客户端塞任意模型名绕过
+    // 计费。清单来源与 AiModelCatalog() 完全一致，避免「菜单里能点但请求被
+    // 静默忽略」这种两头不一致。
     std::string preferredModel;
     if ((*body).isMember("model") && (*body)["model"].isString())
     {
         const std::string requested = (*body)["model"].asString();
         if (!requested.empty())
         {
-            const bool inCatalog =
+            const bool openToClients =
+                std::any_of(settings.models.begin(), settings.models.end(),
+                            [&requested](const AiModelEntry &entry)
+                            {
+                                return entry.enabled && entry.id == requested;
+                            });
+            const bool inConfig =
                 std::any_of(config.models.begin(), config.models.end(),
                             [&requested](const AiModelDef &def)
                             { return def.id == requested; });
-            // 没配清单（老部署）时按两档的模型名放行，其余一律忽略。
-            const bool inTiers =
-                requested == settings.standard.model ||
-                requested == settings.flagship.model;
-            if (inCatalog || (config.models.empty() && inTiers))
+            // 老部署没有开放清单也没配模型清单时，按默认模型名放行。
+            const bool isLegacyDefault = requested == settings.defaultModel;
+            const bool noCatalog = settings.models.empty() && config.models.empty();
+            if (openToClients || inConfig || (noCatalog && isLegacyDefault))
             {
                 preferredModel = requested;
             }
         }
     }
-    const std::string tier =
-        AiTierForPlan(settings, plan, access.isTrial, preferredTier);
+    // 用量日志的 model_tier 列还在，新数据统一写 model——不再有档位。
+    const std::string tier = "model";
     int teamLimit = settings.teamConcurrency.count(plan)
                         ? settings.teamConcurrency.at(plan)
                         : 4;
@@ -1394,9 +1450,19 @@ Task<HttpResponsePtr> AiController::chat(HttpRequestPtr req)
     std::string lastMessage;
     for (const auto &upstreamConfig : upstreams)
     {
+        // 指定了模型：只发给声明能承载它的上游；同一模型多上游时按 priority
+        // 顺序取第一个能用的，前面的失败（限流/额度）自动落到下一个。
+        if (!preferredModel.empty() && !upstreamConfig.supports(preferredModel))
+        {
+            if (lastMessage.empty())
+            {
+                lastMessage = "没有上游能承载模型 " + preferredModel;
+            }
+            continue;
+        }
         const std::string model =
             preferredModel.empty()
-                ? AiModelForTier(upstreamConfig, settings, tier, config.model)
+                ? AiDefaultModelFor(upstreamConfig, settings, config.model)
                 : preferredModel;
         if (model.empty())
         {
@@ -1489,6 +1555,9 @@ Task<HttpResponsePtr> AiController::models(HttpRequestPtr req)
     }
     result.jsondata["models"] = AiModelCatalog();
     result.jsondata["canEdit"] = CanEditModels(userId);
+    // 基准单价（元 / 百万 tokens）：前端用它把「单价 → 倍率」即时折算给管理员看，
+    // 落库仍由服务端算，避免前后端口径漂移。
+    result.jsondata["basePricePerMillion"] = kAiBasePricePerMillion;
     result.setResult(ApiError_Success);
     co_return JsonResponse(result);
 }
@@ -1528,6 +1597,8 @@ Task<HttpResponsePtr> AiController::modelsSave(HttpRequestPtr req)
             text);
         InvalidateAiSettings();
         result.jsondata["models"] = AiModelCatalog();
+        result.jsondata["canEdit"] = CanEditModels(CurrentUserId(req));
+        result.jsondata["basePricePerMillion"] = kAiBasePricePerMillion;
         result.setResult(ApiError_Success);
     }
     catch (const drogon::orm::DrogonDbException &e)
@@ -1611,15 +1682,29 @@ Task<HttpResponsePtr> AiController::usage(HttpRequestPtr req)
 
         if (month == currentMonth)
         {
+            // 已用积分必须按模型倍率加权，否则客户端只能拿裸 tokens 折算，
+            // 混用高倍率模型时会明显偏低（倍率 4 的模型差 4 倍）。
+            // 这条路对所有账号都算一遍：厂商/管理员没有 quota，但「已用」照样要准。
+            const long long usedTokens = MonthlyTeamTokens(userId);
+            result.jsondata["usedTokens"] = static_cast<Json::Int64>(usedTokens);
+            result.jsondata["usedCredits"] =
+                static_cast<double>(usedTokens) / kCreditsUnit;
+
             auto access = TeamService::CheckSubscriptionAccess(userId);
             if (access.hasSubscription && !access.isVendorOrAdmin)
             {
                 const long long quotaTokens =
                     static_cast<long long>(TokenQuotaForPlan(access.plan, access.isTrial)) +
                     AddonCreditTokens(teamId);
-                const long long usedTokens = MonthlyTeamTokens(userId);
-                result.jsondata["quota"] =
+                Json::Value quota =
                     QuotaJson(access.plan, access.isTrial, quotaTokens, usedTokens);
+                // QuotaJson 里是整数除法，1 积分以内的小数会丢；这里给精度版，
+                // 让前端用量数字与 usedCredits 完全一致。
+                quota["usedCredits"] = static_cast<double>(usedTokens) / kCreditsUnit;
+                quota["remainingCredits"] =
+                    static_cast<double>(std::max<long long>(0, quotaTokens - usedTokens)) /
+                    kCreditsUnit;
+                result.jsondata["quota"] = quota;
             }
         }
 
@@ -1697,6 +1782,15 @@ Json::Value UpstreamAdminJson(const drogon::orm::Row &row)
     item["enabled"] = row["enabled"].as<bool>();
     item["monthlyBudget"] =
         static_cast<Json::Int64>(row["monthly_budget"].as<long long>());
+    const auto ids = ParseModelIds(
+        row["supported_models"].isNull()
+            ? "" : row["supported_models"].as<std::string>());
+    Json::Value models(Json::arrayValue);
+    for (const auto &id : ids)
+    {
+        models.append(id);
+    }
+    item["supportedModels"] = models;
     return item;
 }
 
@@ -1761,7 +1855,8 @@ Task<HttpResponsePtr> AiController::adminOverview(HttpRequestPtr req)
         Json::Value upstreams(Json::arrayValue);
         auto rows = db->execSqlSync(
             "select id, name, kind, base_url, key_hint, model_standard, "
-            "       model_flagship, priority, enabled, monthly_budget "
+            "       model_flagship, priority, enabled, monthly_budget, "
+            "       supported_models::text as supported_models "
             "from ai_upstream order by priority, id");
         for (const auto &row : rows)
         {
@@ -1847,7 +1942,8 @@ Task<HttpResponsePtr> AiController::adminUpstreams(HttpRequestPtr req)
         Json::Value items(Json::arrayValue);
         auto rows = db->execSqlSync(
             "select id, name, kind, base_url, key_hint, model_standard, "
-            "       model_flagship, priority, enabled, monthly_budget "
+            "       model_flagship, priority, enabled, monthly_budget, "
+            "       supported_models::text as supported_models "
             "from ai_upstream order by priority, id");
         for (const auto &row : rows)
         {
@@ -1884,6 +1980,35 @@ Task<HttpResponsePtr> AiController::adminSaveUpstream(HttpRequestPtr req)
     const bool enabled = body->get("enabled", true).asBool();
     const long long monthlyBudget =
         std::max<long long>(0, body->get("monthlyBudget", 0).asInt64());
+    // supportedModels：该上游能承载哪些模型。前端传数组；老客户端不传时
+    // 保持原值不动（传空数组才表示「清空，回落到两档模型」）。
+    bool hasSupported = false;
+    std::vector<std::string> supportedModels;
+    if (body->isMember("supportedModels") && (*body)["supportedModels"].isArray())
+    {
+        hasSupported = true;
+        for (const auto &item : (*body)["supportedModels"])
+        {
+            if (!item.isString())
+            {
+                continue;
+            }
+            const std::string id = item.asString();
+            if (id.empty() ||
+                std::find(supportedModels.begin(), supportedModels.end(), id) !=
+                    supportedModels.end())
+            {
+                continue;
+            }
+            supportedModels.push_back(id);
+        }
+        if (supportedModels.size() > 200)
+        {
+            result.setResult(ApiError_InvalidOperation,
+                             "单个上游最多承载 200 个模型");
+            co_return JsonResponse(result);
+        }
+    }
     if (name.empty() || !ValidBaseUrl(baseUrl))
     {
         result.setResult(ApiError_MissingRequiredArgs, "名称和 http(s) 地址必填");
@@ -1929,34 +2054,48 @@ Task<HttpResponsePtr> AiController::adminSaveUpstream(HttpRequestPtr req)
         long long savedId = id;
         if (id > 0)
         {
+            // 没传 supportedModels 时保持库里原值（空字符串走 case 分支），
+            // 避免老客户端只改预算就把承载清单清空了。
+            const std::string supportedText =
+                hasSupported ? ModelIdsToJson(supportedModels) : std::string();
             if (keyEnc.empty())
             {
                 db->execSqlSync(
                     "update ai_upstream set name=$1, kind=$2, base_url=$3, "
                     " model_standard=$4, model_flagship=$5, priority=$6, "
-                    " enabled=$7, monthly_budget=$8, updated_at=now() where id=$9::bigint",
+                    " enabled=$7, monthly_budget=$8, "
+                    " supported_models = case when $9::text = '' then supported_models "
+                    "                         else $9::jsonb end, "
+                    " updated_at=now() where id=$10::bigint",
                     name, kind, baseUrl, modelStandard, modelFlagship, priority,
-                    enabled, monthlyBudget, static_cast<long long>(id));
+                    enabled, monthlyBudget, supportedText,
+                    static_cast<long long>(id));
             }
             else
             {
                 db->execSqlSync(
                     "update ai_upstream set name=$1, kind=$2, base_url=$3, "
                     " model_standard=$4, model_flagship=$5, priority=$6, "
-                    " enabled=$7, monthly_budget=$8, api_key_enc=$9, key_hint=$10, "
-                    " updated_at=now() where id=$11::bigint",
+                    " enabled=$7, monthly_budget=$8, "
+                    " supported_models = case when $9::text = '' then supported_models "
+                    "                         else $9::jsonb end, "
+                    " api_key_enc=$10, key_hint=$11, "
+                    " updated_at=now() where id=$12::bigint",
                     name, kind, baseUrl, modelStandard, modelFlagship, priority,
-                    enabled, monthlyBudget, keyEnc, keyHint, static_cast<long long>(id));
+                    enabled, monthlyBudget, supportedText, keyEnc, keyHint,
+                    static_cast<long long>(id));
             }
         }
         else
         {
+            const std::string supportedText = ModelIdsToJson(supportedModels);
             auto rows = db->execSqlSync(
                 "insert into ai_upstream (name, kind, base_url, api_key_enc, key_hint, "
-                " model_standard, model_flagship, priority, enabled, monthly_budget) "
-                "values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) returning id",
+                " model_standard, model_flagship, priority, enabled, monthly_budget, "
+                " supported_models) "
+                "values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::jsonb) returning id",
                 name, kind, baseUrl, keyEnc, keyHint, modelStandard, modelFlagship,
-                priority, enabled, monthlyBudget);
+                priority, enabled, monthlyBudget, supportedText);
             if (!rows.empty())
             {
                 savedId = rows[0]["id"].as<long long>();
@@ -2016,10 +2155,12 @@ Task<HttpResponsePtr> AiController::adminUpstreamModels(HttpRequestPtr req)
         co_return JsonResponse(result);
     }
 
-    // 三种来源：临时填写的地址 + Key（先试后存），或库里已保存的上游 id。
+    // 三种来源：临时填写的地址 + Key（先试后存），或库里已保存的上游 id，
+    // 或企业自带 Key 的 teamId（复用同一条读取逻辑，省得让管理员再抄一遍 Key）。
     std::string baseUrl = body->get("baseUrl", "").asString();
     std::string apiKey = body->get("apiKey", "").asString();
     const int upstreamId = body->get("id", 0).asInt();
+    const int byokTeamId = body->get("teamId", 0).asInt();
 
     auto db = drogon::app().getDbClient();
     if (db && upstreamId > 0 && (apiKey.empty() || baseUrl.empty()))
@@ -2060,6 +2201,49 @@ Task<HttpResponsePtr> AiController::adminUpstreamModels(HttpRequestPtr req)
         catch (const drogon::orm::DrogonDbException &e)
         {
             LOG_ERROR << "读取上游配置失败: " << e.base().what();
+            result.setResult(ApiError_DatabaseError);
+            co_return JsonResponse(result);
+        }
+    }
+
+    if (db && upstreamId <= 0 && byokTeamId > 0 && (apiKey.empty() || baseUrl.empty()))
+    {
+        try
+        {
+            auto rows = db->execSqlSync(
+                "select base_url, api_key_enc from team_ai_provider where team_id = $1",
+                byokTeamId);
+            if (!rows.empty())
+            {
+                if (baseUrl.empty())
+                {
+                    baseUrl = rows[0]["base_url"].as<std::string>();
+                }
+                if (apiKey.empty())
+                {
+                    const std::string stored = rows[0]["api_key_enc"].as<std::string>();
+                    std::string secret;
+                    std::string secretError;
+                    if (IsEncryptedAiKey(stored))
+                    {
+                        if (!LoadAiSecret(secret, secretError) ||
+                            !DecryptAiKey(stored, secret, apiKey))
+                        {
+                            result.setResult(ApiError_InvalidOperation,
+                                             "企业 Key 无法解密，请重新填写");
+                            co_return JsonResponse(result);
+                        }
+                    }
+                    else
+                    {
+                        apiKey = stored;
+                    }
+                }
+            }
+        }
+        catch (const drogon::orm::DrogonDbException &e)
+        {
+            LOG_ERROR << "读取企业 AI 配置失败: " << e.base().what();
             result.setResult(ApiError_DatabaseError);
             co_return JsonResponse(result);
         }
@@ -2250,7 +2434,8 @@ Task<HttpResponsePtr> AiController::adminTeams(HttpRequestPtr req)
                 " and u.created_at < " + kMonthEndSql + ") as used_tokens, "
                 "  exists(select 1 from team_ai_provider p where p.team_id=t.id and p.enabled) as byok, "
                 "  coalesce((select p.key_hint from team_ai_provider p where p.team_id=t.id),'') as key_hint, "
-                "  coalesce((select p.name from team_ai_provider p where p.team_id=t.id),'') as byok_name "
+                "  coalesce((select p.name from team_ai_provider p where p.team_id=t.id),'') as byok_name, "
+                "  coalesce((select p.supported_models::text from team_ai_provider p where p.team_id=t.id),'[]') as byok_models "
                 "from team t "
                 "left join lateral (select plan,is_trial,end_date from team_subscription ts "
                 "  where ts.team_id=t.id and ts.status=1 and ts.product='ueaicad' "
@@ -2278,6 +2463,12 @@ Task<HttpResponsePtr> AiController::adminTeams(HttpRequestPtr req)
             item["byok"] = row["byok"].as<bool>();
             item["keyHint"] = row["key_hint"].as<std::string>();
             item["byokName"] = row["byok_name"].as<std::string>();
+            Json::Value byokModels(Json::arrayValue);
+            for (const auto &id : ParseModelIds(row["byok_models"].as<std::string>()))
+            {
+                byokModels.append(id);
+            }
+            item["supportedModels"] = byokModels;
             item["source"] = row["byok"].as<bool>() ? "byok" : "platform";
             item["status"] = (quota > 0 && used >= quota) ? "exhausted" : "ok";
             items.append(item);
@@ -2308,6 +2499,35 @@ Task<HttpResponsePtr> AiController::adminBindByok(HttpRequestPtr req)
     const std::string apiKey = body->get("apiKey", "").asString();
     const std::string modelStandard = body->get("modelStandard", "").asString();
     const std::string modelFlagship = body->get("modelFlagship", "").asString();
+    // 企业自带的 Key 也一样按「承载模型清单」走，不再分标准/旗舰两档。
+    std::vector<std::string> supportedModels;
+    bool hasSupported = false;
+    if (body->isMember("supportedModels") && (*body)["supportedModels"].isArray())
+    {
+        hasSupported = true;
+        for (const auto &item : (*body)["supportedModels"])
+        {
+            if (!item.isString()) continue;
+            const std::string id = item.asString();
+            if (id.empty()) continue;
+            if (std::find(supportedModels.begin(), supportedModels.end(), id) !=
+                supportedModels.end())
+            {
+                continue;
+            }
+            supportedModels.push_back(id);
+        }
+        if (supportedModels.size() > 200)
+        {
+            result.setResult(ApiError_InvalidOperation, "单个上游最多承载 200 个模型");
+            co_return JsonResponse(result);
+        }
+    }
+    const std::string supportedText =
+        hasSupported ? ModelIdsToJson(supportedModels) : std::string();
+    // 新建行不能把空串塞给 jsonb（''::jsonb 会直接抛 22P02），空串在这里转成 '[]'。
+    const std::string supportedInsert =
+        supportedText.empty() ? std::string("[]") : supportedText;
     const bool enabled = body->get("enabled", true).asBool();
     if (teamId <= 0 || !ValidBaseUrl(baseUrl))
     {
@@ -2358,27 +2578,32 @@ Task<HttpResponsePtr> AiController::adminBindByok(HttpRequestPtr req)
         {
             db->execSqlSync(
                 "insert into team_ai_provider (team_id, name, base_url, api_key_enc, "
-                " key_hint, model_standard, model_flagship, enabled) "
-                "values ($1,$2,$3,$4,$5,$6,$7,$8)",
+                " key_hint, model_standard, model_flagship, supported_models, enabled) "
+                "values ($1,$2,$3,$4,$5,$6,$7,$8::jsonb,$9)",
                 teamId, name, baseUrl, keyEnc, keyHint, modelStandard, modelFlagship,
-                enabled);
+                supportedInsert, enabled);
         }
         else if (keyEnc.empty())
         {
             db->execSqlSync(
                 "update team_ai_provider set name=$1, base_url=$2, "
-                " model_standard=$3, model_flagship=$4, enabled=$5, updated_at=now() "
-                "where team_id=$6",
-                name, baseUrl, modelStandard, modelFlagship, enabled, teamId);
+                " model_standard=$3, model_flagship=$4, "
+                " supported_models = case when $5::text = '' then supported_models "
+                "                         else $5::jsonb end, "
+                " enabled=$6, updated_at=now() "
+                "where team_id=$7",
+                name, baseUrl, modelStandard, modelFlagship, supportedText, enabled, teamId);
         }
         else
         {
             db->execSqlSync(
                 "update team_ai_provider set name=$1, base_url=$2, api_key_enc=$3, "
-                " key_hint=$4, model_standard=$5, model_flagship=$6, enabled=$7, "
-                " updated_at=now() where team_id=$8",
+                " key_hint=$4, model_standard=$5, model_flagship=$6, "
+                " supported_models = case when $7::text = '' then supported_models "
+                "                         else $7::jsonb end, "
+                " enabled=$8, updated_at=now() where team_id=$9",
                 name, baseUrl, keyEnc, keyHint, modelStandard, modelFlagship,
-                enabled, teamId);
+                supportedText, enabled, teamId);
         }
         result.setResult(ApiError_Success);
     }
