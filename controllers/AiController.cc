@@ -1108,6 +1108,30 @@ Json::Value AiModelCatalog()
     return list;
 }
 
+// 用户端视角的清单：上游采购单价是厂商成本，只发给能改清单的人（管理员 / 厂商
+// 团队管理员），普通用户只该知道倍率。清单本身照发，价格字段剥掉，免得界面上
+// 不显示、直接请求接口却还拿得到。价格表与基准单价同理，只给管理员。
+static Json::Value AiCatalogForUser(const Json::Value &catalog, bool canEdit)
+{
+    if (canEdit || !catalog.isArray())
+    {
+        return catalog;
+    }
+    Json::Value out(Json::arrayValue);
+    for (const auto &item : catalog)
+    {
+        if (!item.isObject())
+        {
+            out.append(item);
+            continue;
+        }
+        Json::Value row = item;
+        row.removeMember("price");
+        out.append(row);
+    }
+    return out;
+}
+
 double ModelMultiplierFor(const std::string &model)
 {
     // 优先级：客户端设置页维护的清单 > 配置文件清单 > 库里两档配置。
@@ -1587,12 +1611,18 @@ Task<HttpResponsePtr> AiController::models(HttpRequestPtr req)
         result.setResult(ApiError_TokenInvalidOrExpired);
         co_return JsonResponse(result);
     }
-    result.jsondata["models"] = AiModelCatalog();
-    result.jsondata["priceTable"] = AiPriceTable();
-    result.jsondata["canEdit"] = CanEditModels(userId);
-    // 基准单价（元 / 百万 tokens）：前端用它把「单价 → 倍率」即时折算给管理员看，
-    // 落库仍由服务端算，避免前后端口径漂移。
-    result.jsondata["basePricePerMillion"] = kAiBasePricePerMillion;
+    const bool canEdit = CanEditModels(userId);
+    result.jsondata["canEdit"] = canEdit;
+    result.jsondata["models"] = AiCatalogForUser(AiModelCatalog(), canEdit);
+    if (canEdit)
+    {
+        // 价目表与基准单价只服务于管理端的「上游目录」预填与「单价 → 倍率」折算，
+        // 普通用户不需要，也就不下发。
+        result.jsondata["priceTable"] = AiPriceTable();
+        // 基准单价（元 / 百万 tokens）：前端用它把「单价 → 倍率」即时折算给管理员看，
+        // 落库仍由服务端算，避免前后端口径漂移。
+        result.jsondata["basePricePerMillion"] = kAiBasePricePerMillion;
+    }
     result.setResult(ApiError_Success);
     co_return JsonResponse(result);
 }
@@ -1631,10 +1661,14 @@ Task<HttpResponsePtr> AiController::modelsSave(HttpRequestPtr req)
             "on conflict (id) do update set data = excluded.data, updated_at = now()",
             text);
         InvalidateAiSettings();
-        result.jsondata["models"] = AiModelCatalog();
-        result.jsondata["priceTable"] = AiPriceTable();
-        result.jsondata["canEdit"] = CanEditModels(CurrentUserId(req));
-        result.jsondata["basePricePerMillion"] = kAiBasePricePerMillion;
+        const bool canEdit = CanEditModels(CurrentUserId(req));
+        result.jsondata["canEdit"] = canEdit;
+        result.jsondata["models"] = AiCatalogForUser(AiModelCatalog(), canEdit);
+        if (canEdit)
+        {
+            result.jsondata["priceTable"] = AiPriceTable();
+            result.jsondata["basePricePerMillion"] = kAiBasePricePerMillion;
+        }
         result.setResult(ApiError_Success);
     }
     catch (const drogon::orm::DrogonDbException &e)
