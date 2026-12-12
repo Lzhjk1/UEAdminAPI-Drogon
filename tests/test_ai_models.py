@@ -47,8 +47,7 @@ pytestmark = pytest.mark.skipif(
     reason="需要已编译后端（build/ 或 build-win/Release/）与 config.yaml",
 )
 
-MODELS_YAML = """  AI:
-    Enabled: true
+MODELS_YAML = """    Enabled: true
     Models:
       - Id: hy4-flash
         Name: 混元 4 Flash
@@ -79,17 +78,23 @@ def _wait_ping(base_url: str, timeout: float = 20.0) -> None:
     raise RuntimeError("临时后端未在 20 秒内启动")
 
 
-def _config_with_models(port: int) -> str:
-    """把 AI.Models 注入 custom_config，并把监听端口换掉。"""
+def _config_with_models(port: int, extra_yaml: str = "") -> str:
+    """把 AI 的模型清单（以及可选的额外配置）合并进已有的 AI 段，并把监听端口换掉。
+
+    注意：不能新插一个 `AI:` 键——config.yaml 里已有 `AI:`（放 ModelMultipliers），
+    YAML 重复键会让后出现的覆盖先出现的，注入的 Models 就悄悄丢失了。
+    """
     lines = CONFIG.read_text(encoding="utf-8").splitlines()
     out: list[str] = []
     injected = False
     for line in lines:
         out.append(line)
-        if not injected and line.strip() == "custom_config:":
+        if not injected and re.fullmatch(r"  AI:\s*", line):
             out.extend(MODELS_YAML.rstrip("\n").split("\n"))
+            if extra_yaml:
+                out.extend(extra_yaml.rstrip("\n").split("\n"))
             injected = True
-    assert injected, "config.yaml 里没有 custom_config 段"
+    assert injected, "config.yaml 里没有 AI 段"
     text = "\n".join(out) + "\n"
     return re.sub(r"(listeners:\s*\n(?:.*\n)*?\s*port:\s*)\d+",
                   lambda m: m.group(1) + str(port), text, count=1)
@@ -148,3 +153,56 @@ def test_yaml_injection_keeps_listener_port():
     text = _config_with_models(12345)
     assert "port: 12345" in text
     assert "Id: hy4-flash" in text
+
+
+def test_exposes_official_price_table(models_env):
+    """价目表跟着模型清单一起下发，管理端的「从上游目录添加」靠它预填单价。"""
+    body = models_env._request("GET", "/api/ai/models", check=False)
+    assert body.get("code") == 0, body
+    data = body.get("data") or {}
+    table = data.get("priceTable") or body.get("priceTable") or {}
+    expected = {
+        "hy4-flash": 0.88,
+        "hy4": 9.00,
+        "deepseek-v4.1-flash-1017": 3.50,
+        "glm-5.4": 13.00,
+        "glm-5.3-flashx": 3.25,
+        "glm-5.3-flash": 1.30,
+        "kimi-k3.1-pro": 26.75,
+        "minimax-m4": 8.75,
+    }
+    for model_id, price in expected.items():
+        assert model_id in table, f"价目表缺少 {model_id}: {table}"
+        assert abs(float(table[model_id]) - price) < 1e-6, (model_id, table[model_id])
+
+
+def test_config_price_table_overrides_default(tmp_path, seeded_org):
+    """config 里配了 AI.PriceTable 就整表覆盖内置默认表，加模型不用改代码。"""
+    port = _free_port()
+    extra = """    PriceTable:
+      custom-model: 4.5
+"""
+    (tmp_path / "config.yaml").write_text(_config_with_models(port, extra), encoding="utf-8")
+    env = dict(os.environ)
+    for key in ("UE_AI_ENABLED", "UE_AI_BASE_URL", "UE_AI_KEY", "UE_AI_MODEL"):
+        env.pop(key, None)
+    proc = subprocess.Popen(
+        [str(BINARY)], cwd=str(tmp_path), env=env,
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    base_url = f"http://127.0.0.1:{port}"
+    try:
+        _wait_ping(base_url)
+        client = ApiClient(base_url)
+        login = client.login_pwd(seeded_org.vendor_name, seeded_org.vendor_password)
+        assert login.get("code") == 0, login
+        body = client._request("GET", "/api/ai/models", check=False)
+        assert body.get("code") == 0, body
+        table = (body.get("data") or {}).get("priceTable") or body.get("priceTable") or {}
+        assert table == {"custom-model": 4.5}, table
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()

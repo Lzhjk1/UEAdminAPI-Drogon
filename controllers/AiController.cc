@@ -1022,6 +1022,31 @@ static bool CanEditModels(int userId)
     return TeamService::IsVendorTeamAdmin(userId);
 }
 
+// 官方价目表：键是上游 model id，值是「输入:输出 = 3:1 折算的综合单价」
+// （元 / 百万 tokens）。只用于管理端「添加模型」时的默认单价，落库仍以
+// 管理员填的 price 为准；config 的 AI.PriceTable 非空时整表覆盖。
+// 来源：腾讯云 TokenHub 模型价格 2026-12-10 版（广州，目录价；DeepSeek 取高峰价）。
+Json::Value AiPriceTable()
+{
+    const auto custom = drogon::app().getCustomConfig();
+    if (custom.isMember("AI") && custom["AI"].isObject() &&
+        custom["AI"].isMember("PriceTable") && custom["AI"]["PriceTable"].isObject() &&
+        !custom["AI"]["PriceTable"].empty())
+    {
+        return custom["AI"]["PriceTable"];
+    }
+    Json::Value table(Json::objectValue);
+    table["hy4-flash"] = 0.88;
+    table["hy4"] = 9.00;
+    table["deepseek-v4.1-flash-1017"] = 3.50;
+    table["glm-5.4"] = 13.00;
+    table["glm-5.3-flashx"] = 3.25;
+    table["glm-5.3-flash"] = 1.30;
+    table["kimi-k3.1-pro"] = 26.75;
+    table["minimax-m4"] = 8.75;
+    return table;
+}
+
 Json::Value AiModelCatalog()
 {
     Json::Value list(Json::arrayValue);
@@ -1563,6 +1588,7 @@ Task<HttpResponsePtr> AiController::models(HttpRequestPtr req)
         co_return JsonResponse(result);
     }
     result.jsondata["models"] = AiModelCatalog();
+    result.jsondata["priceTable"] = AiPriceTable();
     result.jsondata["canEdit"] = CanEditModels(userId);
     // 基准单价（元 / 百万 tokens）：前端用它把「单价 → 倍率」即时折算给管理员看，
     // 落库仍由服务端算，避免前后端口径漂移。
@@ -1606,6 +1632,7 @@ Task<HttpResponsePtr> AiController::modelsSave(HttpRequestPtr req)
             text);
         InvalidateAiSettings();
         result.jsondata["models"] = AiModelCatalog();
+        result.jsondata["priceTable"] = AiPriceTable();
         result.jsondata["canEdit"] = CanEditModels(CurrentUserId(req));
         result.jsondata["basePricePerMillion"] = kAiBasePricePerMillion;
         result.setResult(ApiError_Success);
