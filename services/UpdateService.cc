@@ -48,6 +48,41 @@ size_t Utf8CharCount(const std::string &text)
     return count;
 }
 
+// 官网与客户端只应看到「对外」部分：更新说明里单独一行「对外发布时不用公开」
+// 之后是研发/测试/厂商内部条目，公开接口返回前按这一行截断。
+// 数据库里保留原文，管理端编辑、列表仍读完整内容，不丢内部说明。
+std::string PublicNotesText(const std::string &notes)
+{
+    size_t start = 0;
+    while (start < notes.size())
+    {
+        size_t end = notes.find('\n', start);
+        if (end == std::string::npos) end = notes.size();
+        size_t a = start;
+        // UTF-8 BOM 行首保护：首个说明可能带 BOM
+        if (a == 0 && end - a >= 3 &&
+            static_cast<unsigned char>(notes[a]) == 0xEF &&
+            static_cast<unsigned char>(notes[a + 1]) == 0xBB &&
+            static_cast<unsigned char>(notes[a + 2]) == 0xBF)
+            a += 3;
+        while (a < end && (notes[a] == ' ' || notes[a] == '\t'))
+            ++a;
+        std::string line = notes.substr(a, end - a);
+        while (!line.empty() && (line.back() == '\r' || line.back() == ' ' || line.back() == '\t'))
+            line.pop_back();
+        if (line.find("对外发布时不用公开") != std::string::npos)
+        {
+            std::string head = notes.substr(0, start);
+            while (!head.empty() && (head.back() == '\r' || head.back() == '\n' ||
+                                     head.back() == ' ' || head.back() == '\t'))
+                head.pop_back();
+            return head;
+        }
+        start = end + 1;
+    }
+    return notes;
+}
+
 // 把 "11.7.120" 解析成数值数组；非数字段按 0 处理
 std::vector<int> ParseVersion(const std::string &version)
 {
@@ -589,7 +624,7 @@ HttpResult UpdateService::CheckUpdate(int userId,
         result.jsondata["sizeBytes"] =
             row["size_bytes"].isNull() ? 0 : static_cast<Json::Int64>(row["size_bytes"].as<int64_t>());
         result.jsondata["sha256"] = row["sha256"].as<std::string>();
-        result.jsondata["notes"] = row["notes"].isNull() ? "" : row["notes"].as<std::string>();
+        result.jsondata["notes"] = row["notes"].isNull() ? "" : PublicNotesText(row["notes"].as<std::string>());
         result.jsondata["publishedAt"] = row["published_at"].isNull() ? "" : row["published_at"].as<std::string>();
         result.jsondata["downloadUrl"] = ServerHost() + "/api/update/download/" + latestVersion;
 
@@ -1908,7 +1943,7 @@ HttpResult UpdateService::PublicReleases(int limit, const std::string &product)
             item["sizeBytes"] = row["size_bytes"].isNull()
                 ? 0 : static_cast<Json::Int64>(row["size_bytes"].as<int64_t>());
             item["sha256"] = row["sha256"].as<std::string>();
-            item["notes"] = row["notes"].as<std::string>();
+            item["notes"] = PublicNotesText(row["notes"].as<std::string>());
             item["publishedAt"] = row["published_at"].isNull()
                 ? std::string() : row["published_at"].as<std::string>();
             item["downloadUrl"] =
