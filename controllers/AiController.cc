@@ -1048,7 +1048,9 @@ Json::Value AiPriceTable()
 }
 
 // 内置模型的推理档位声明：键是发给上游的 model id。
-// 只列 TokenHub 官方文档《深度思考》推理深度配置表里的模型（2026-12）：
+// 前半部分来自 TokenHub 官方文档《深度思考》推理深度配置表（2026-12）；
+// DeepSeek V4.1 Flash / Kimi K3.1 Pro / MiniMax M4、M3.1 Flash 官方表未列，
+// 但 2026-12-16 对生产 TokenHub 按量端点实测通过 reasoning_effort，一并补上：
 // 取值和默认档各模型不同，所以按模型声明，前端只展示模型真正支持的档位；
 // MiniMax（thinking.type 自适应）等其他模型不下发 reasoning 字段，请求里也不带，
 // 避免把不认识的 reasoning_effort 发给上游导致报错。
@@ -1100,6 +1102,29 @@ AiReasoningSpec AiReasoningSpecOf(const std::string &modelId)
     else if (modelId == "kimi-k3")
     {
         spec.defaultName = "最大";
+        spec.levels = {{"低", "low"}, {"高", "high"}, {"最大", "max"}};
+    }
+    // 以下模型官方《深度思考》的 reasoning_effort 表未列，2026-12-16 实测生产
+    // TokenHub 按量端点（/v1/chat/completions）确认：DeepSeek V4.1 Flash 支持
+    // low/high/max/none，Kimi K3.1 Pro 支持 low/high/max/none；MiniMax M4 与
+    // MiniMax M3.1 Flash 只支持 low/high/max（传 none 上游返回 400），
+    // 所以这两个不给「关闭思考」档，避免前端把非法值发给上游。
+    else if (modelId == "deepseek-v4.1-flash-1214" ||
+             modelId == "deepseek-v4.1-flash-1017")
+    {
+        spec.defaultName = "高";
+        spec.levels = {{"低", "low"}, {"高", "high"}, {"最大", "max"},
+                       {"关闭思考", "none"}};
+    }
+    else if (modelId == "kimi-k3.1-pro")
+    {
+        spec.defaultName = "最大";
+        spec.levels = {{"低", "low"}, {"高", "high"}, {"最大", "max"},
+                       {"关闭思考", "none"}};
+    }
+    else if (modelId == "minimax-m4" || modelId == "minimax-m3.1-flash")
+    {
+        spec.defaultName = "高";
         spec.levels = {{"低", "low"}, {"高", "high"}, {"最大", "max"}};
     }
     return spec;

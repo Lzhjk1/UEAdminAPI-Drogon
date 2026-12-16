@@ -25,6 +25,25 @@ pytestmark = pytest.mark.skipif(
     reason="需要已编译后端（build/ 或 build-win/Release/）与 config.yaml",
 )
 
+# 实测确认支持 reasoning_effort 的新模型（追加到共享的 MODELS_YAML 清单里，
+# 不改 test_ai_models.py 对默认两条模型的精确断言）。
+NEW_MODELS_YAML = """      - Id: deepseek-v4.1-flash-1214
+        Name: DeepSeek V4.1 Flash 1214
+        Multiplier: 1.0
+      - Id: deepseek-v4.1-flash-1017
+        Name: DeepSeek V4.1 Flash 1017
+        Multiplier: 1.0
+      - Id: kimi-k3.1-pro
+        Name: Kimi K3.1 Pro
+        Multiplier: 1.0
+      - Id: minimax-m4
+        Name: MiniMax M4
+        Multiplier: 1.0
+      - Id: minimax-m3.1-flash
+        Name: MiniMax M3.1 Flash
+        Multiplier: 1.0
+"""
+
 
 class _MockUpstream(BaseHTTPRequestHandler):
     requests: list[dict] = []
@@ -74,7 +93,8 @@ def reasoning_env(tmp_path, seeded_org):
         "(now() at time zone 'Asia/Shanghai')::date + 365, 1, false)"
     )
     port = _free_port()
-    (tmp_path / "config.yaml").write_text(_config_with_models(port), encoding="utf-8")
+    (tmp_path / "config.yaml").write_text(
+        _config_with_models(port, extra_yaml=NEW_MODELS_YAML), encoding="utf-8")
     env = dict(os.environ)
     for key in ("UE_AI_ENABLED", "UE_AI_BASE_URL", "UE_AI_KEY", "UE_AI_MODEL"):
         env.pop(key, None)
@@ -123,6 +143,18 @@ def test_catalog_announces_reasoning_per_model(reasoning_env):
     ds = models["deepseek-v4-pro"]["reasoning"]
     assert ds["default"] == "高"
     assert [lv["value"] for lv in ds["levels"]] == ["low", "high", "max", "none"]
+    for mid in ("deepseek-v4.1-flash-1214", "deepseek-v4.1-flash-1017"):
+        m = models[mid]["reasoning"]
+        assert m["default"] == "高", mid
+        assert [lv["value"] for lv in m["levels"]] == ["low", "high", "max", "none"], mid
+    kimi = models["kimi-k3.1-pro"]["reasoning"]
+    assert kimi["default"] == "最大"
+    assert [lv["value"] for lv in kimi["levels"]] == ["low", "high", "max", "none"]
+    for mid in ("minimax-m4", "minimax-m3.1-flash"):
+        m = models[mid]["reasoning"]
+        assert m["default"] == "高", mid
+        # MiniMax 新模型不接受 none，目录里不能出现「关闭思考」档
+        assert [lv["value"] for lv in m["levels"]] == ["low", "high", "max"], mid
 
 
 def _chat(client, model: str, reasoning: str | None):
@@ -141,6 +173,31 @@ def test_reasoning_name_maps_to_upstream_effort(reasoning_env):
     assert "reasoning" not in sent
     sent = _chat(reasoning_env, "deepseek-v4-pro", "max")
     assert sent["reasoning_effort"] == "max"
+
+
+def test_new_models_map_reasoning_effort(reasoning_env):
+    _MockUpstream.requests = []
+    cases = (
+        ("deepseek-v4.1-flash-1214", "关闭思考", "none"),
+        ("deepseek-v4.1-flash-1214", "high", "high"),
+        ("deepseek-v4.1-flash-1017", "低", "low"),
+        ("kimi-k3.1-pro", "最大", "max"),
+        ("kimi-k3.1-pro", "none", "none"),
+        ("minimax-m4", "高", "high"),
+        ("minimax-m3.1-flash", "低", "low"),
+    )
+    for model, name, effort in cases:
+        sent = _chat(reasoning_env, model, name)
+        assert sent["reasoning_effort"] == effort, (model, name)
+        assert "reasoning" not in sent
+
+
+def test_minimax_rejects_none_and_unknown_effort(reasoning_env):
+    _MockUpstream.requests = []
+    for model in ("minimax-m4", "minimax-m3.1-flash"):
+        for bad in ("none", "关闭思考", "medium"):
+            sent = _chat(reasoning_env, model, bad)
+            assert "reasoning_effort" not in sent, (model, bad)
 
 
 def test_unknown_or_missing_reasoning_is_not_forwarded(reasoning_env):
