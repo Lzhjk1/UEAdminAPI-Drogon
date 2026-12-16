@@ -1047,6 +1047,122 @@ Json::Value AiPriceTable()
     return table;
 }
 
+// 内置模型的推理档位声明：键是发给上游的 model id。
+// 只列 TokenHub 官方文档《深度思考》推理深度配置表里的模型（2026-12）：
+// 取值和默认档各模型不同，所以按模型声明，前端只展示模型真正支持的档位；
+// MiniMax（thinking.type 自适应）等其他模型不下发 reasoning 字段，请求里也不带，
+// 避免把不认识的 reasoning_effort 发给上游导致报错。
+struct AiReasoningLevel
+{
+    const char *name;
+    const char *value;
+};
+
+struct AiReasoningSpec
+{
+    const char *defaultName = "";
+    std::vector<AiReasoningLevel> levels;
+};
+
+AiReasoningSpec AiReasoningSpecOf(const std::string &modelId)
+{
+    AiReasoningSpec spec;
+    if (modelId == "hy4-flash" || modelId == "hy4" ||
+        modelId == "hy4-preview")
+    {
+        spec.defaultName = "高";
+        spec.levels = {{"高", "high"}, {"不思考", "no_think"}};
+    }
+    else if (modelId == "hy3")
+    {
+        spec.defaultName = "高";
+        spec.levels = {{"低", "low"}, {"高", "high"}, {"不思考", "no_think"}};
+    }
+    else if (modelId == "deepseek-v4-pro")
+    {
+        spec.defaultName = "高";
+        spec.levels = {{"低", "low"}, {"高", "high"}, {"最大", "max"},
+                       {"关闭思考", "none"}};
+    }
+    else if (modelId == "glm-5.4" || modelId == "glm-5.3" ||
+             modelId == "glm-5.3-flash" || modelId == "glm-5.3-flashx")
+    {
+        spec.defaultName = "最大";
+        spec.levels = {{"低", "low"}, {"高", "high"}, {"最大", "max"}};
+    }
+    else if (modelId == "glm-5.2")
+    {
+        spec.defaultName = "最大";
+        spec.levels = {{"最小", "minimal"}, {"低", "low"}, {"中", "medium"},
+                       {"高", "high"}, {"超高", "xhigh"}, {"最大", "max"},
+                       {"关闭思考", "none"}};
+    }
+    else if (modelId == "kimi-k3")
+    {
+        spec.defaultName = "最大";
+        spec.levels = {{"低", "low"}, {"高", "high"}, {"最大", "max"}};
+    }
+    return spec;
+}
+
+Json::Value AiReasoningJson(const AiReasoningSpec &spec)
+{
+    Json::Value obj(Json::objectValue);
+    obj["enabled"] = true;
+    obj["default"] = spec.defaultName;
+    Json::Value levels(Json::arrayValue);
+    for (const auto &lv : spec.levels)
+    {
+        Json::Value item(Json::objectValue);
+        item["name"] = lv.name;
+        item["value"] = lv.value;
+        levels.append(item);
+    }
+    obj["levels"] = levels;
+    return obj;
+}
+
+// 给目录里的模型附上 reasoning 字段（前端按 {enabled, default, levels:[{name,value}]} 渲染档位）。
+void AiAttachReasoning(Json::Value &item, const std::string &modelId)
+{
+    const AiReasoningSpec spec = AiReasoningSpecOf(modelId);
+    if (!spec.levels.empty())
+    {
+        item["reasoning"] = AiReasoningJson(spec);
+    }
+}
+
+// 把客户端传的档位名（如「高」）或直接值（如 high）映射成该模型上游接受的
+// reasoning_effort；不支持的模型或档位返回空串，此时请求不带该字段，走上游默认。
+std::string AiResolveReasoningEffort(const std::string &modelId,
+                                     const std::string &requested)
+{
+    if (requested.empty())
+    {
+        return "";
+    }
+    const AiReasoningSpec spec = AiReasoningSpecOf(modelId);
+    if (spec.levels.empty())
+    {
+        return "";
+    }
+    std::string lower;
+    lower.reserve(requested.size());
+    for (const char c : requested)
+    {
+        lower.push_back(static_cast<char>(
+            std::tolower(static_cast<unsigned char>(c))));
+    }
+    for (const auto &lv : spec.levels)
+    {
+        if (requested == lv.name || lower == lv.value)
+        {
+            return lv.value;
+        }
+    }
+    return "";
+}
+
 Json::Value AiModelCatalog()
 {
     Json::Value list(Json::arrayValue);
@@ -1066,6 +1182,7 @@ Json::Value AiModelCatalog()
             item["note"] = entry.note;
             item["price"] = entry.price;
             item["multiplier"] = std::max(0.1, entry.multiplier);
+            AiAttachReasoning(item, entry.id);
             list.append(item);
         }
         return list;
@@ -1081,6 +1198,7 @@ Json::Value AiModelCatalog()
             item["note"] = def.note;
             item["price"] = def.multiplier * kAiBasePricePerMillion;
             item["multiplier"] = def.multiplier;
+            AiAttachReasoning(item, def.id);
             list.append(item);
         }
         return list;
@@ -1099,6 +1217,7 @@ Json::Value AiModelCatalog()
         item["note"] = "";
         item["price"] = std::max(0.1, multiplier) * kAiBasePricePerMillion;
         item["multiplier"] = std::max(0.1, multiplier);
+        AiAttachReasoning(item, id);
         list.append(item);
     };
     // 兜底：既没开放清单也没配置模型清单的老部署，只给一个默认模型。
@@ -1441,6 +1560,13 @@ Task<HttpResponsePtr> AiController::chat(HttpRequestPtr req)
             }
         }
     }
+    // 思考档位：客户端传档位名（如「高」）或直接值（如 high），按实际发给上游的
+    // model 在循环里映射成顶层 reasoning_effort；模型不支持时忽略。
+    std::string requestedReasoning;
+    if ((*body).isMember("reasoning") && (*body)["reasoning"].isString())
+    {
+        requestedReasoning = (*body)["reasoning"].asString();
+    }
     // 用量日志的 model_tier 列还在，新数据统一写 model——不再有档位。
     const std::string tier = "model";
     int teamLimit = settings.teamConcurrency.count(plan)
@@ -1529,6 +1655,15 @@ Task<HttpResponsePtr> AiController::chat(HttpRequestPtr req)
         }
         Json::Value upstream = base;
         upstream["model"] = model;
+        if (!requestedReasoning.empty())
+        {
+            const std::string effort =
+                AiResolveReasoningEffort(model, requestedReasoning);
+            if (!effort.empty())
+            {
+                upstream["reasoning_effort"] = effort;
+            }
+        }
 
         std::string path;
         auto client = ClientFor(upstreamConfig.baseUrl, path);
