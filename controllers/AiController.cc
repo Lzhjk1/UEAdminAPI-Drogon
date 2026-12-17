@@ -1047,6 +1047,147 @@ Json::Value AiPriceTable()
     return table;
 }
 
+// 内置模型的推理档位声明：键是发给上游的 model id。
+// 前半部分来自 TokenHub 官方文档《深度思考》推理深度配置表（2026-12）；
+// DeepSeek V4.1 Flash / Kimi K3.1 Pro / MiniMax M4、M3.1 Flash 官方表未列，
+// 但 2026-12-16 对生产 TokenHub 按量端点实测通过 reasoning_effort，一并补上：
+// 取值和默认档各模型不同，所以按模型声明，前端只展示模型真正支持的档位；
+// MiniMax（thinking.type 自适应）等其他模型不下发 reasoning 字段，请求里也不带，
+// 避免把不认识的 reasoning_effort 发给上游导致报错。
+struct AiReasoningLevel
+{
+    const char *name;
+    const char *value;
+};
+
+struct AiReasoningSpec
+{
+    const char *defaultName = "";
+    std::vector<AiReasoningLevel> levels;
+};
+
+AiReasoningSpec AiReasoningSpecOf(const std::string &modelId)
+{
+    AiReasoningSpec spec;
+    if (modelId == "hy4-flash" || modelId == "hy4" ||
+        modelId == "hy4-preview")
+    {
+        spec.defaultName = "高";
+        spec.levels = {{"高", "high"}, {"不思考", "no_think"}};
+    }
+    else if (modelId == "hy3")
+    {
+        spec.defaultName = "高";
+        spec.levels = {{"低", "low"}, {"高", "high"}, {"不思考", "no_think"}};
+    }
+    else if (modelId == "deepseek-v4-pro")
+    {
+        spec.defaultName = "高";
+        spec.levels = {{"低", "low"}, {"高", "high"}, {"最大", "max"},
+                       {"关闭思考", "none"}};
+    }
+    else if (modelId == "glm-5.4" || modelId == "glm-5.3" ||
+             modelId == "glm-5.3-flash" || modelId == "glm-5.3-flashx")
+    {
+        spec.defaultName = "最大";
+        spec.levels = {{"低", "low"}, {"高", "high"}, {"最大", "max"}};
+    }
+    else if (modelId == "glm-5.2")
+    {
+        spec.defaultName = "最大";
+        spec.levels = {{"最小", "minimal"}, {"低", "low"}, {"中", "medium"},
+                       {"高", "high"}, {"超高", "xhigh"}, {"最大", "max"},
+                       {"关闭思考", "none"}};
+    }
+    else if (modelId == "kimi-k3")
+    {
+        spec.defaultName = "最大";
+        spec.levels = {{"低", "low"}, {"高", "high"}, {"最大", "max"}};
+    }
+    // 以下模型官方《深度思考》的 reasoning_effort 表未列，2026-12-16 实测生产
+    // TokenHub 按量端点（/v1/chat/completions）确认：DeepSeek V4.1 Flash 支持
+    // low/high/max/none，Kimi K3.1 Pro 支持 low/high/max/none；MiniMax M4 与
+    // MiniMax M3.1 Flash 只支持 low/high/max（传 none 上游返回 400），
+    // 所以这两个不给「关闭思考」档，避免前端把非法值发给上游。
+    else if (modelId == "deepseek-v4.1-flash-1214" ||
+             modelId == "deepseek-v4.1-flash-1017")
+    {
+        spec.defaultName = "高";
+        spec.levels = {{"低", "low"}, {"高", "high"}, {"最大", "max"},
+                       {"关闭思考", "none"}};
+    }
+    else if (modelId == "kimi-k3.1-pro")
+    {
+        spec.defaultName = "最大";
+        spec.levels = {{"低", "low"}, {"高", "high"}, {"最大", "max"},
+                       {"关闭思考", "none"}};
+    }
+    else if (modelId == "minimax-m4" || modelId == "minimax-m3.1-flash")
+    {
+        spec.defaultName = "高";
+        spec.levels = {{"低", "low"}, {"高", "high"}, {"最大", "max"}};
+    }
+    return spec;
+}
+
+Json::Value AiReasoningJson(const AiReasoningSpec &spec)
+{
+    Json::Value obj(Json::objectValue);
+    obj["enabled"] = true;
+    obj["default"] = spec.defaultName;
+    Json::Value levels(Json::arrayValue);
+    for (const auto &lv : spec.levels)
+    {
+        Json::Value item(Json::objectValue);
+        item["name"] = lv.name;
+        item["value"] = lv.value;
+        levels.append(item);
+    }
+    obj["levels"] = levels;
+    return obj;
+}
+
+// 给目录里的模型附上 reasoning 字段（前端按 {enabled, default, levels:[{name,value}]} 渲染档位）。
+void AiAttachReasoning(Json::Value &item, const std::string &modelId)
+{
+    const AiReasoningSpec spec = AiReasoningSpecOf(modelId);
+    if (!spec.levels.empty())
+    {
+        item["reasoning"] = AiReasoningJson(spec);
+    }
+}
+
+// 把客户端传的档位名（如「高」）或直接值（如 high）映射成该模型上游接受的
+// reasoning_effort；不支持的模型或档位返回空串，此时请求不带该字段，走上游默认。
+std::string AiResolveReasoningEffort(const std::string &modelId,
+                                     const std::string &requested)
+{
+    if (requested.empty())
+    {
+        return "";
+    }
+    const AiReasoningSpec spec = AiReasoningSpecOf(modelId);
+    if (spec.levels.empty())
+    {
+        return "";
+    }
+    std::string lower;
+    lower.reserve(requested.size());
+    for (const char c : requested)
+    {
+        lower.push_back(static_cast<char>(
+            std::tolower(static_cast<unsigned char>(c))));
+    }
+    for (const auto &lv : spec.levels)
+    {
+        if (requested == lv.name || lower == lv.value)
+        {
+            return lv.value;
+        }
+    }
+    return "";
+}
+
 Json::Value AiModelCatalog()
 {
     Json::Value list(Json::arrayValue);
@@ -1066,6 +1207,7 @@ Json::Value AiModelCatalog()
             item["note"] = entry.note;
             item["price"] = entry.price;
             item["multiplier"] = std::max(0.1, entry.multiplier);
+            AiAttachReasoning(item, entry.id);
             list.append(item);
         }
         return list;
@@ -1081,6 +1223,7 @@ Json::Value AiModelCatalog()
             item["note"] = def.note;
             item["price"] = def.multiplier * kAiBasePricePerMillion;
             item["multiplier"] = def.multiplier;
+            AiAttachReasoning(item, def.id);
             list.append(item);
         }
         return list;
@@ -1099,6 +1242,7 @@ Json::Value AiModelCatalog()
         item["note"] = "";
         item["price"] = std::max(0.1, multiplier) * kAiBasePricePerMillion;
         item["multiplier"] = std::max(0.1, multiplier);
+        AiAttachReasoning(item, id);
         list.append(item);
     };
     // 兜底：既没开放清单也没配置模型清单的老部署，只给一个默认模型。
@@ -1106,6 +1250,30 @@ Json::Value AiModelCatalog()
         settings.defaultModel.empty() ? config.model : settings.defaultModel;
     push(defaultId, "默认模型", 1.0);
     return list;
+}
+
+// 用户端视角的清单：上游采购单价是厂商成本，只发给能改清单的人（管理员 / 厂商
+// 团队管理员），普通用户只该知道倍率。清单本身照发，价格字段剥掉，免得界面上
+// 不显示、直接请求接口却还拿得到。价格表与基准单价同理，只给管理员。
+static Json::Value AiCatalogForUser(const Json::Value &catalog, bool canEdit)
+{
+    if (canEdit || !catalog.isArray())
+    {
+        return catalog;
+    }
+    Json::Value out(Json::arrayValue);
+    for (const auto &item : catalog)
+    {
+        if (!item.isObject())
+        {
+            out.append(item);
+            continue;
+        }
+        Json::Value row = item;
+        row.removeMember("price");
+        out.append(row);
+    }
+    return out;
 }
 
 double ModelMultiplierFor(const std::string &model)
@@ -1417,6 +1585,13 @@ Task<HttpResponsePtr> AiController::chat(HttpRequestPtr req)
             }
         }
     }
+    // 思考档位：客户端传档位名（如「高」）或直接值（如 high），按实际发给上游的
+    // model 在循环里映射成顶层 reasoning_effort；模型不支持时忽略。
+    std::string requestedReasoning;
+    if ((*body).isMember("reasoning") && (*body)["reasoning"].isString())
+    {
+        requestedReasoning = (*body)["reasoning"].asString();
+    }
     // 用量日志的 model_tier 列还在，新数据统一写 model——不再有档位。
     const std::string tier = "model";
     int teamLimit = settings.teamConcurrency.count(plan)
@@ -1505,6 +1680,15 @@ Task<HttpResponsePtr> AiController::chat(HttpRequestPtr req)
         }
         Json::Value upstream = base;
         upstream["model"] = model;
+        if (!requestedReasoning.empty())
+        {
+            const std::string effort =
+                AiResolveReasoningEffort(model, requestedReasoning);
+            if (!effort.empty())
+            {
+                upstream["reasoning_effort"] = effort;
+            }
+        }
 
         std::string path;
         auto client = ClientFor(upstreamConfig.baseUrl, path);
@@ -1587,12 +1771,18 @@ Task<HttpResponsePtr> AiController::models(HttpRequestPtr req)
         result.setResult(ApiError_TokenInvalidOrExpired);
         co_return JsonResponse(result);
     }
-    result.jsondata["models"] = AiModelCatalog();
-    result.jsondata["priceTable"] = AiPriceTable();
-    result.jsondata["canEdit"] = CanEditModels(userId);
-    // 基准单价（元 / 百万 tokens）：前端用它把「单价 → 倍率」即时折算给管理员看，
-    // 落库仍由服务端算，避免前后端口径漂移。
-    result.jsondata["basePricePerMillion"] = kAiBasePricePerMillion;
+    const bool canEdit = CanEditModels(userId);
+    result.jsondata["canEdit"] = canEdit;
+    result.jsondata["models"] = AiCatalogForUser(AiModelCatalog(), canEdit);
+    if (canEdit)
+    {
+        // 价目表与基准单价只服务于管理端的「上游目录」预填与「单价 → 倍率」折算，
+        // 普通用户不需要，也就不下发。
+        result.jsondata["priceTable"] = AiPriceTable();
+        // 基准单价（元 / 百万 tokens）：前端用它把「单价 → 倍率」即时折算给管理员看，
+        // 落库仍由服务端算，避免前后端口径漂移。
+        result.jsondata["basePricePerMillion"] = kAiBasePricePerMillion;
+    }
     result.setResult(ApiError_Success);
     co_return JsonResponse(result);
 }
@@ -1631,10 +1821,14 @@ Task<HttpResponsePtr> AiController::modelsSave(HttpRequestPtr req)
             "on conflict (id) do update set data = excluded.data, updated_at = now()",
             text);
         InvalidateAiSettings();
-        result.jsondata["models"] = AiModelCatalog();
-        result.jsondata["priceTable"] = AiPriceTable();
-        result.jsondata["canEdit"] = CanEditModels(CurrentUserId(req));
-        result.jsondata["basePricePerMillion"] = kAiBasePricePerMillion;
+        const bool canEdit = CanEditModels(CurrentUserId(req));
+        result.jsondata["canEdit"] = canEdit;
+        result.jsondata["models"] = AiCatalogForUser(AiModelCatalog(), canEdit);
+        if (canEdit)
+        {
+            result.jsondata["priceTable"] = AiPriceTable();
+            result.jsondata["basePricePerMillion"] = kAiBasePricePerMillion;
+        }
         result.setResult(ApiError_Success);
     }
     catch (const drogon::orm::DrogonDbException &e)

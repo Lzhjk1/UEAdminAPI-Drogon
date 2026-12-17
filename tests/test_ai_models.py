@@ -176,6 +176,37 @@ def test_exposes_official_price_table(models_env):
         assert abs(float(table[model_id]) - price) < 1e-6, (model_id, table[model_id])
 
 
+def test_plain_user_does_not_receive_upstream_price(models_env, registered_email_account):
+    """普通用户只该看到倍率：清单照发，采购单价 / 价目表 / 基准价都不下发。
+
+    界面不显示还不够——单价是厂商成本，直接请求接口也不该拿到。
+    """
+    plain = ApiClient(models_env.base_url)
+    registered_email_account.login(plain)
+    body = plain._request("GET", "/api/ai/models", check=False)
+    assert body.get("code") == 0, body
+    data = body.get("data") or {}
+    models = data.get("models") or body.get("models") or []
+    assert models, f"清单应当照常下发: {body}"
+    assert data.get("canEdit") is False, data
+    for model in models:
+        assert "price" not in model, f"普通用户不该拿到上游单价: {model}"
+    assert "priceTable" not in data and "priceTable" not in body
+    assert "basePricePerMillion" not in data and "basePricePerMillion" not in body
+    assert all(m.get("multiplier") is not None for m in models), models
+
+
+def test_vendor_keeps_upstream_price(models_env):
+    """厂商要拿单价预填价目表、算倍率，不能跟着一起剥。"""
+    body = models_env._request("GET", "/api/ai/models", check=False)
+    assert body.get("code") == 0, body
+    data = body.get("data") or {}
+    models = data.get("models") or body.get("models") or []
+    assert data.get("canEdit") is True, data
+    assert all(isinstance(m.get("price"), (int, float)) for m in models), models
+    assert data.get("basePricePerMillion") is not None, data
+
+
 def test_config_price_table_overrides_default(tmp_path, seeded_org):
     """config 里配了 AI.PriceTable 就整表覆盖内置默认表，加模型不用改代码。"""
     port = _free_port()
