@@ -3,7 +3,7 @@
 <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <meta name="referrer" content="no-referrer" />
+    <meta name="referrer" content="same-origin" />
     <title>设备登录验证</title>
     <style>
         body { font-family: 'Microsoft YaHei', 'PingFang SC', sans-serif; background: #f5f7fa; display: flex; align-items: center; justify-content: center; min-height: 100vh; margin: 0; }
@@ -29,7 +29,8 @@
             <button type="submit">继续</button>
             <div class="err">[[error]]</div>
         </form>
-        <div class="warn">系统只会把登录令牌交给发起本次登录的客户端。请勿把验证码告诉他人，也不要在他人发来的链接中输入验证码。</div>
+        <div class="warn">普通登录仅向发起设备签发令牌。机器人授权仅开放你确认的权限。请勿把验证码告诉他人，也不要在他人发来的链接中输入验证码。</div>
+        [[botLink]]
     </div>
 </body>
 </html>

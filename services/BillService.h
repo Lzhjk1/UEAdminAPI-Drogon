@@ -32,7 +32,8 @@ public:
     static drogon::Task<utils::HttpResult> CreateAddonOrder(int userId,
                                                             const std::string &sku,
                                                             int channel,
-                                                            const std::string &idemKey);
+                                                            const std::string &idemKey,
+                                                            int expectedTeam = 0, int64_t expectedCents = 0);
 
     // 支付组：一次下单同时生成微信/支付宝两笔订单，任一方支付成功后关闭另一笔
     static drogon::Task<utils::HttpResult> CreateOrderGroup(int userId,
@@ -43,6 +44,8 @@ public:
 
     // 兜底：组内已有一笔支付、另一笔关闭后仍可能被支付的订单，定期查单补偿
     static drogon::Task<void> ReconcileClosedSiblings();
+    static drogon::Task<bool> ClosePersonalOrder(int userId, std::string orderNo);
+    static bool AddonQuote(const std::string &sku, int64_t &cents, std::string &label);
 
     static drogon::Task<utils::HttpResult> GetOrder(int userId, const std::string &orderNo);
 

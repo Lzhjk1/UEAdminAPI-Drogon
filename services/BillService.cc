@@ -790,6 +790,38 @@ bool ShouldUseMock(int channel)
 
 } // namespace
 
+bool BillService::AddonQuote(const std::string &sku,int64_t &cents,std::string &label)
+{
+    AddonSkuInfo info;
+    if(!LookupAddonSku(sku,info)) return false;
+    cents=info.amountCents;
+    label=info.description+"（"+std::to_string(info.days)+" 天）";
+    return true;
+}
+
+Task<bool> BillService::ClosePersonalOrder(int uid,std::string no)
+{
+    auto db=app().getDbClient();
+    auto rows=db->execSqlSync("select channel from payment_order where user_id=$1 and order_no=$2 "
+        "and status=0 and pay_group is null",uid,no);
+    if(rows.empty()) co_return false;
+    int ch=rows[0]["channel"].as<int>();
+    if(ch==1 || ch==2){
+        if(!PaymentConfig::ChannelReady(ch)) co_return false;
+        auto result=co_await CloseProviderOrder(ch,no);
+        if(!result.ok || result.alreadyPaid){
+            auto query=co_await QueryProvider(ch,no);
+            if(query.ok && query.paid){
+                std::string err;
+                SettleOrder(no,ch,query.providerTradeNo,query.paidCents,"close-query",err);
+            }
+            if(!query.ok || query.paid || !query.closed) co_return false;
+        }
+    } else if(ch!=9 || !MockPayEnabled()) co_return false;
+    co_return !db->execSqlSync("update payment_order set status=2 where user_id=$1 and order_no=$2 "
+        "and status=0 and pay_group is null returning id",uid,no).empty();
+}
+
 Task<HttpResult> BillService::CreateOrder(int userId, int64_t amountCents, int channel, const std::string &idemKey)
 {
     HttpResult result;
@@ -947,7 +979,8 @@ Task<HttpResult> BillService::CreateOrder(int userId, int64_t amountCents, int c
 }
 
 Task<HttpResult> BillService::CreateAddonOrder(int userId, const std::string &sku,
-                                              int channel, const std::string &idemKey)
+                                              int channel, const std::string &idemKey,
+                                              int expectedTeam, int64_t expectedCents)
 {
     HttpResult result;
     AddonSkuInfo info;
@@ -983,6 +1016,14 @@ Task<HttpResult> BillService::CreateAddonOrder(int userId, const std::string &sk
             co_return result;
         }
         const int teamId = teamRows[0]["id"].as<int>();
+
+        // A confirmed bot preview is valid only for the quoted team and price.
+        if (expectedTeam && (expectedTeam != teamId ||
+                             expectedCents != info.amountCents))
+        {
+            result.setResult(ApiErrorCode::ApiError_InvalidOperation, "团队或价格已变化，请重新预览");
+            co_return result;
+        }
 
         auto fillOrder = [&](const std::string &orderNo, const std::string &qrContent,
                              const std::string &payUrl, int status,
@@ -1902,6 +1943,17 @@ NotifyReply BillService::HandleWechatNotify(const std::string &body,
 
 Task<void> BillService::ReconcileClosedSiblings()
 {
+    if(app().getCustomConfig()["BotCheckout"].get("CloseExpired",false).asBool()){
+        try {
+            app().getDbClient()->execSqlSync("update bot_grant set draft=null, draft_op=null, confirm_hash=null, confirm_until=null "
+                "where confirm_until<=now() and draft_op='invoice'");
+            auto stale=app().getDbClient()->execSqlSync("select user_id,order_no from payment_order "
+                "where status=0 and pay_group is null and expire_at<=now() order by expire_at limit 10");
+            for(const auto &r:stale)
+                co_await ClosePersonalOrder(r["user_id"].as<int>(),r["order_no"].as<std::string>());
+        } catch(...) { LOG_WARN << "Expired order reconciliation failed"; }
+    }
+
     auto db = drogon::app().getDbClient();
     try
     {

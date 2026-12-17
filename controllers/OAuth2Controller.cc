@@ -324,11 +324,20 @@ HttpResponsePtr TokenError(int status, const std::string &error,
     return resp;
 }
 
-HttpResponsePtr RenderLoginPage(const std::string &userCode, const std::string &redirectUri) {
+HttpResponsePtr RenderLoginPage(const std::string &userCode, const std::string &redirectUri, bool bot=false) {
     HttpViewData viewData;
+    viewData.insertAsString("purpose",bot?"验证身份后，请核对机器人权限":"此页面将授权您的客户端登录 IRC");
+    viewData.insertAsString("warning",bot?"机器人无法获得你的登录令牌。":"登录令牌只会交给发起本次登录的客户端。");
+    viewData.insertAsString("tabStyle",bot?"display:none":"");
+    viewData.insertAsString("loginAction",bot?"/bot/device":"/login");
     viewData.insertAsString("userCode", HttpViewData::htmlTranslate(userCode));
     viewData.insertAsString("redirectUri", HttpViewData::htmlTranslate(redirectUri));
     auto resp = HttpResponse::newHttpViewResponse("oauth2_login.csp", viewData);
+    if(bot) {
+        resp->addHeader("Cache-Control","no-store");
+        resp->addHeader("Referrer-Policy","same-origin");
+        resp->addHeader("Content-Security-Policy","default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'");
+    }
     resp->setStatusCode(k200OK);
     return resp;
 }
@@ -337,6 +346,8 @@ HttpResponsePtr RenderDeviceVerify(const std::string &userCode, const std::strin
     HttpViewData viewData;
     viewData.insertAsString("userCode", HttpViewData::htmlTranslate(userCode));
     viewData.insertAsString("error", HttpViewData::htmlTranslate(error));
+    viewData.insertAsString("botLink",std::getenv("UE_BOT_SECRET") ?
+        "<p class='sub'><a href='/bot/device'>管理机器人授权与查询结果</a></p>" : "");
     auto resp = HttpResponse::newHttpViewResponse("device_verify.csp", viewData);
     resp->setStatusCode(error.empty() ? k200OK : k400BadRequest);
     return resp;
@@ -511,6 +522,19 @@ Task<HttpResponsePtr> OAuth2Controller::deviceVerificationSubmit(HttpRequestPtr 
         co_return RenderDeviceVerify("", "请输入设备上显示的验证码");
     }
 
+    // 0 is excluded by the normal RFC 8628 code generator. Never accept bot codes from links.
+    if (userCode.size()==8 && userCode.front()=='0' && std::getenv("UE_BOT_SECRET")) {
+        auto code=userCode;
+        for(auto &c:code) c=static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+        const auto origin=std::getenv("UE_BOT_ORIGIN");
+        if(!origin || req->getHeader("origin")!=origin || !req->query().empty())
+            co_return RenderDeviceVerify("", "请在本页输入本人申请的验证码");
+        auto rows=co_await app().getDbClient()->execSqlCoro(
+            "select 1 from bot_grant where device_hash=$1 and expires>now() and not active and attempts<5",
+            drogon::utils::getSha256(code));
+        if(rows.empty()) co_return RenderDeviceVerify("", "验证码不存在或已过期");
+        co_return RenderLoginPage(code,"",true);
+    }
     auto session = sessionService->FindByUserCode(userCode);
     if (!session) {
         co_return RenderDeviceVerify(userCode, "验证码不存在或已过期");

@@ -38,19 +38,19 @@
 <body>
     <div class="card">
         <h2>通过 ueadmin 登录</h2>
-        <p class="sub">此页面将授权您的客户端登录 IRC</p>
+        <p class="sub">[[purpose]]</p>
         <p class="sub" style="color:#9a3412;background:#fff7ed;border:1px solid #fed7aa;border-radius:8px;padding:10px 12px;line-height:1.6;">
-            登录令牌只会交给发起本次登录的客户端。如果你没有主动在客户端发起登录，请关闭此页面，不要把验证码告诉他人。
+            [[warning]]如果你没有主动在客户端发起登录，请关闭此页面，不要把验证码告诉他人。
         </p>
 
-        <div class="tabs">
+        <div class="tabs" style="[[tabStyle]]">
             <div class="tab active" data-tab="pwd">账号密码</div>
             <div class="tab" data-tab="qr">扫码登录</div>
         </div>
 
         <!-- 账号密码: 保持原生表单提交 (同源, 避开了 fetch 的 CORS 预检) -->
         <div class="panel active" id="panel-pwd">
-            <form id="loginForm">
+            <form id="loginForm" method="post" action="[[loginAction]]">
                 <!-- controller 已对 userCode/redirectUri 做 HTML 转义，防止查询参数 XSS -->
                 <input type="hidden" name="user_code" value="[[userCode]]" />
                 <input type="hidden" name="redirect_uri" value="[[redirectUri]]" />
@@ -64,6 +64,7 @@
         </div>
 
         <!-- 扫码登录 -->
+<%c++ if (@@.get<std::string>("loginAction")=="/login") { %>
         <div class="panel" id="panel-qr">
             <div class="ptabs">
                 <div class="ptab active" data-platform="wechat">微信</div>
@@ -76,7 +77,9 @@
             <button type="button" class="linkbtn" id="fallbackQr">二维码显示不出来？改用跳转腾讯登录页</button>
             <div class="err" id="qrErr"></div>
         </div>
+<%c++ } %>
     </div>
+<%c++ if (@@.get<std::string>("loginAction")=="/login") { %>
     <script>
         // 登录页与后端同源，直接用原生表单提交可避免 fetch 的 CORS 预检限制。
         // 后端登录成功会 302 到会话保存的 loopback 通知地址（http://127.0.0.1:<port>/cb 或 ueloginreturn://），
@@ -232,5 +235,6 @@
             });
         })();
     </script>
+<%c++ } %>
 </body>
 </html>
