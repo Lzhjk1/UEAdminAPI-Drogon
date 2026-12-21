@@ -795,7 +795,8 @@ HttpResult TeamService::GetBootstrap(int userId)
         result.jsondata["privilege"] = row["privilege"].as<int>();
         const bool isSuperAdmin = row["is_super_admin"].as<bool>();
         const bool isVendorTeam = !row["team_is_vendor"].isNull() && row["team_is_vendor"].as<bool>();
-        const bool vendorMax = isVendorTeam && isSuperAdmin;
+        // 厂商团队的所有有效成员都享最高权益；管理角色只决定后台操作能力
+        const bool vendorMax = isVendorTeam;
         result.jsondata["isSuperAdmin"] = isSuperAdmin;
         result.jsondata["isVendor"] = isVendorTeam;
         result.jsondata["canVendorConsole"] = isSuperAdmin;
@@ -955,7 +956,8 @@ HttpResult TeamService::GetTeam(int userId)
             teamRows[0]["owner_user_id"].isNull() ? 0 : teamRows[0]["owner_user_id"].as<int>();
         const bool isVendor = teamRows[0]["is_vendor"].as<bool>();
         const bool superAdmin = IsSuperAdmin(db, userId);
-        const bool vendorMax = isVendor && superAdmin;
+        // 厂商团队的所有有效成员都享最高权益；管理角色只决定后台操作能力
+        const bool vendorMax = isVendor;
         result.jsondata["isVendor"] = isVendor;
         if (vendorMax) result.jsondata["vendorMax"] = true;
         // 客户端据此决定是否把「团队管理员」/「超级管理员」作为可勾选角色
