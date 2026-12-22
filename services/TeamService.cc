@@ -752,6 +752,26 @@ bool TeamService::IsVendorTeamAdmin(int userId)
     }
 }
 
+bool TeamService::IsVendorTeamMember(int userId)
+{
+    try
+    {
+        auto db = drogon::app().getDbClient();
+        auto rows = db->execSqlSync(
+            "select tm.team_id from team_member tm "
+            "join team t on t.id = tm.team_id "
+            "where tm.user_id = $1 and tm.status = 1 and coalesce(t.is_vendor, false) "
+            "limit 1",
+            userId);
+        return !rows.empty();
+    }
+    catch (const drogon::orm::DrogonDbException &e)
+    {
+        LOG_ERROR << "TeamService::IsVendorTeamMember 查询失败: " << e.base().what();
+        return false;
+    }
+}
+
 HttpResult TeamService::GetBootstrap(int userId)
 {
     HttpResult result;

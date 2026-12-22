@@ -18,6 +18,9 @@ public:
     // 厂商控制台权限（反馈 / 安装包 / 资源市场）：仅厂商团队（team.is_vendor）的团队管理员
     static bool IsVendorTeamAdmin(int userId);
 
+    // 厂商团队成员（含团队管理员与普通成员）：仅厂商团队（team.is_vendor）中状态正常的成员
+    static bool IsVendorTeamMember(int userId);
+
     // 我的团队：团队信息 + 付费期 + 成员列表
     static utils::HttpResult GetTeam(int userId);
 
