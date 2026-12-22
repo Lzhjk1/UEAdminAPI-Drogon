@@ -1,0 +1,21 @@
+services:
+  ueadmin-redis:
+    image: redis:8-alpine
+    container_name: ueadmin_redis
+    restart: unless-stopped
+    # 仅绑定本机回环；若通过 Docker 内网让 blue/green 访问，可加 networks 并把 UE_REDIS_HOST=ueadmin_redis
+    ports:
+      - "127.0.0.1:6379:6379"
+    command:
+      - sh
+      - -c
+      - exec redis-server --appendonly yes --maxmemory 128mb --maxmemory-policy volatile-ttl --requirepass "$${REDIS_PASSWORD}"
+    environment:
+      REDIS_PASSWORD: "${UE_REDIS_PASSWORD:?请先在同目录 .env 设置强密码 UE_REDIS_PASSWORD}"
+    volumes:
+      - ./redis-data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "REDISCLI_AUTH=\"$$REDIS_PASSWORD\" redis-cli ping | grep -q PONG"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
