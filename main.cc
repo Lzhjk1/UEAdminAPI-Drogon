@@ -140,6 +140,13 @@ int main() {
         LOG_INFO << "启动成功, 开始初始化插件与服务";
         // 初始化测试模式配置 (最先初始化, 以便后续服务读取)
         TestModeConfig::Init(drogon::app().getCustomConfig());
+
+        // 安装包下载基址：DownloadCdn 非空则全量包走 CDN（留空 = 源站直连，行为不变）
+        {
+            const auto &dlCfg = drogon::app().getCustomConfig();
+            LOG_INFO << "[Update] ServerHost=" << dlCfg.get("ServerHost", "").asString()
+                     << " DownloadCdn=" << dlCfg.get("DownloadCdn", "").asString();
+        }
         // 初始化支付渠道配置（支付宝 / 微信支付），凭据缺失时渠道不可用
         UEAdminAPI::Services::PaymentConfig::Init(drogon::app().getCustomConfig());
         // 初始化单例服务

@@ -6,6 +6,8 @@
 
 #include "DeltaBuilder.h"
 
+#include "DownloadBase.h"
+
 #include <openssl/sha.h>
 #include <openssl/evp.h>
 
@@ -215,6 +217,15 @@ std::string ServerHost()
 {
     const auto &cfg = drogon::app().getCustomConfig();
     return cfg.get("ServerHost", "").asString();
+}
+
+// 安装包全量下载基址：custom_config.DownloadCdn 非空则走 CDN 公共下载接口
+// （CDN 边缘回源本服务 /api/update/public/download/...），留空则与历史行为完全一致
+std::string DownloadBase()
+{
+    const auto &cfg = drogon::app().getCustomConfig();
+    return UEAdminAPI::Services::BuildDownloadBase(cfg.get("ServerHost", "").asString(),
+                                                cfg.get("DownloadCdn", "").asString());
 }
 
 // 团队付费/授权/是否存在过付费记录
@@ -626,7 +637,8 @@ HttpResult UpdateService::CheckUpdate(int userId,
         result.jsondata["sha256"] = row["sha256"].as<std::string>();
         result.jsondata["notes"] = row["notes"].isNull() ? "" : PublicNotesText(row["notes"].as<std::string>());
         result.jsondata["publishedAt"] = row["published_at"].isNull() ? "" : row["published_at"].as<std::string>();
-        result.jsondata["downloadUrl"] = ServerHost() + "/api/update/download/" + latestVersion;
+        // 全量包：配置了 DownloadCdn 则走 CDN（公共下载接口无需鉴权、可缓存）
+        result.jsondata["downloadUrl"] = DownloadBase() + latestVersion;
 
         // 差量包：基线精确匹配且已发布才下发；downloadUrl 始终是全量包，老客户端行为不变
         result.jsondata["packageKind"] = "full";
