@@ -1960,8 +1960,8 @@ HttpResult UpdateService::PublicReleases(int limit, const std::string &product)
             item["publishedAt"] = row["published_at"].isNull()
                 ? std::string() : row["published_at"].as<std::string>();
             item["downloadUrl"] =
-                DownloadBase() + "/api/update/public/download/" +
-                row["version"].as<std::string>() + "?product=" + product;
+                DownloadBase() + row["version"].as<std::string>() +
+                "?product=" + product;
             items.append(item);
         }
 
