@@ -55,6 +55,7 @@ custom_config:
 
   # 服务器域名
   ServerHost: "[这里填服务器域名]"
+  DownloadCdn: ""               # 安装包全量下载加速：填 CDN 域名（如 https://dl.uesoft.com）；留空 = 源站直连
 
   # 内置 AI 模型代理（/api/ai/chat）
   # Key 只保存在服务端；客户端登录后凭令牌使用，不再要求用户自备 Key。

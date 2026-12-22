@@ -143,6 +143,13 @@ int main() {
         TestModeConfig::Init(drogon::app().getCustomConfig());
         // 初始化可选 Redis 客户端 (需先于 MFA/ActionToken/DeviceLogin/ThirdParty 初始化)
         UEAdminAPI::utils::RedisStore::Init(drogon::app().getCustomConfig());
+
+        // 安装包下载基址：DownloadCdn 非空则全量包走 CDN（留空 = 源站直连，行为不变）
+        {
+            const auto &dlCfg = drogon::app().getCustomConfig();
+            LOG_INFO << "[Update] ServerHost=" << dlCfg.get("ServerHost", "").asString()
+                     << " DownloadCdn=" << dlCfg.get("DownloadCdn", "").asString();
+        }
         // 初始化支付渠道配置（支付宝 / 微信支付），凭据缺失时渠道不可用
         UEAdminAPI::Services::PaymentConfig::Init(drogon::app().getCustomConfig());
         // 初始化单例服务
