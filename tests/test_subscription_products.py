@@ -170,6 +170,65 @@ def test_vendor_super_admin_gets_both_products(seeded_org, logged_client):
     assert data["products"]["ueaicad"]["plan"] == "max"
 
 
+def test_vendor_team_regular_members_get_max_entitlements(seeded_org, logged_client, cleanup_members):
+    """厂商团队的所有有效成员自动享最高权益，与是否超级管理员无关。"""
+    _set_subs(seeded_org.team_id, [
+        ("ueaicad", "pro", -1, False),
+        ("pdms", "network", 365, False),
+    ])
+    admin = logged_client(seeded_org.admin_name, seeded_org.admin_password)
+    before = _bootstrap(admin)
+    assert before["isSuperAdmin"] is False
+    assert not before.get("vendorMax")
+
+    _psql(f"update team set is_vendor = true where id = {seeded_org.team_id}")
+    admin_boot = _bootstrap(admin)
+    assert admin_boot["vendorMax"] is True
+    assert admin_boot["subscription"]["active"] is True
+    assert admin_boot["subscription"]["plan"] == "max"
+    assert admin_boot["products"]["ueaicad"]["source"] == "vendor"
+    assert admin_boot["products"]["ueaicad"]["plan"] == "max"
+    assert admin_boot["products"]["pdms"]["source"] == "vendor"
+    assert admin_boot["featureAuth"]["cloud_project"] is True
+    assert admin_boot["featureAuth"]["online_update"] is True
+
+    member_name = f"{NAME_PREFIX}{uuid.uuid4().hex[:6]}_eng"
+    _data(_create_member(admin, member_name))
+    engineer = logged_client(member_name, MEMBER_PASSWORD)
+    boot = _bootstrap(engineer)
+    assert boot["isSuperAdmin"] is False
+    assert boot["canVendorConsole"] is False
+    assert boot["team"]["roleCode"] == "engineer"
+    assert boot["vendorMax"] is True
+    assert boot["subscription"]["active"] is True
+    assert boot["subscription"]["plan"] == "max"
+    assert boot["subscription"]["endDate"] == ""
+    assert boot["products"]["ueaicad"]["active"] is True
+    assert boot["products"]["ueaicad"]["source"] == "vendor"
+    assert boot["products"]["ueaicad"]["plan"] == "max"
+    assert boot["products"]["pdms"]["active"] is True
+    assert boot["products"]["pdms"]["source"] == "vendor"
+    assert boot["featureAuth"]["cloud_project"] is True
+    assert boot["featureAuth"]["online_update"] is True
+
+    team = _data(engineer._request("GET", "/api/team"))
+    assert team["vendorMax"] is True
+    assert team["isVendor"] is True
+    assert team["canGrantSuperAdmin"] is False
+    assert team["subscription"]["plan"] == "max"
+    assert team["products"]["ueaicad"]["plan"] == "max"
+    assert team["products"]["pdms"]["source"] == "vendor"
+
+    # 离开厂商团队后不再享最高权益
+    _psql(
+        "update team_member set status = 0 "
+        f"where team_id = {seeded_org.team_id} and user_id = {boot['userId']}"
+    )
+    left = _bootstrap(engineer)
+    assert not left.get("vendorMax")
+    assert left.get("isVendor", False) is False
+
+
 def test_admin_subscription_product_param(seeded_org, logged_client):
     vendor = logged_client(seeded_org.vendor_name, seeded_org.vendor_password)
     today = datetime.date.today()
