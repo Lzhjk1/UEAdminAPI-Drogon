@@ -1,7 +1,11 @@
 #include "MFA_Channels.h"
+#include "utils/RedisStore.h"
 #include <drogon/drogon.h>
+#include <json/json.h>
 
 #include <algorithm>
+#include <cstdint>
+#include <sstream>
 
 #define LOG_TAG "[MFAChannels]"
 
@@ -20,6 +24,25 @@ bool ConstantTimeEquals(const std::string &a, const std::string &b) {
     return diff == 0;
 }
 
+UEAdminAPI::utils::RedisStore *ActiveRedis() {
+    auto *r = UEAdminAPI::utils::RedisStore::Instance();
+    return (r && r->IsEnabled()) ? r : nullptr;
+}
+
+std::string MfaRedisKey(eChannelType ch, const std::string &baseInfo) {
+    const char *tag = (ch == eChannelType::SMS) ? "sms" : (ch == eChannelType::Email ? "email" : "other");
+    return std::string("mfa:") + tag + ":" + baseInfo;
+}
+
+int64_t NowEpochMs() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+}
+
+int64_t TimePointToEpochMs(std::chrono::system_clock::time_point tp) {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(tp.time_since_epoch()).count();
+}
+
 } // namespace
 
 // ========== MFAChannelBase ==========
@@ -33,6 +56,34 @@ eChannelType MFAChannelBase::ChannelType() const {
 
 std::optional<std::shared_ptr<ICodePair>> MFAChannelBase::GetCodePair(const std::string &key, const eMFAType& type) {
     if (type == eMFAType::Error) return std::nullopt;
+    if (auto *redis = ActiveRedis()) {
+        auto raw = redis->Get(MfaRedisKey(_channelType, key));
+        if (!raw) return std::nullopt;
+        Json::Value arr;
+        Json::CharReaderBuilder rb;
+        std::string errs;
+        std::istringstream iss(*raw);
+        if (!Json::parseFromStream(rb, iss, &arr, &errs) || !arr.isArray()) {
+            return std::nullopt;
+        }
+        const int64_t nowMs = NowEpochMs();
+        for (const auto &it : arr) {
+            if (!it.isObject()) continue;
+            const int64_t expMs = it["expireAtMs"].asInt64();
+            if (expMs <= nowMs) continue;
+            const eMFAType itemType = static_cast<eMFAType>(it["mfaType"].asUInt());
+            if (!(itemType & type)) continue;
+            const std::string code = it["code"].asString();
+            const auto expTp = std::chrono::system_clock::time_point(std::chrono::milliseconds(expMs));
+            if (_channelType == eChannelType::SMS) {
+                return std::make_shared<CodePairBase::SMSCodePair>(key, code, itemType, expTp);
+            }
+            if (_channelType == eChannelType::Email) {
+                return std::make_shared<CodePairBase::EmailCodePair>(key, code, itemType, expTp);
+            }
+        }
+        return std::nullopt;
+    }
     std::lock_guard lock(_mutex);
     for (const auto &p : _listCodePairs) {
         if (p->BaseInfo() == key && (p->MFAType() & type))
@@ -42,6 +93,82 @@ std::optional<std::shared_ptr<ICodePair>> MFAChannelBase::GetCodePair(const std:
 }
 
 bool MFAChannelBase::VerifyTheCode(const std::string &baseInfo, const std::string &code, eMFAType type, std::string &errorMsg, bool isConsume) {
+    if (type == eMFAType::Error) {
+        errorMsg = "验证码不存在或已过期";
+        return false;
+    }
+    if (auto *redis = ActiveRedis()) {
+        static const char *kVerifyLua =
+            "local raw = redis.call('GET', KEYS[1]) "
+            "if not raw then return 'NOT_FOUND' end "
+            "local ok, arr = pcall(cjson.decode, raw) "
+            "if not ok or type(arr) ~= 'table' then "
+            "  redis.call('DEL', KEYS[1]) return 'NOT_FOUND' "
+            "end "
+            "local nowMs = tonumber(ARGV[1]) "
+            "local qType = tonumber(ARGV[2]) "
+            "local inputCode = ARGV[3] "
+            "local isConsume = (ARGV[4] == '1') "
+            "local maxFail = tonumber(ARGV[5]) "
+            "local kept = {} "
+            "local matchIdx = nil "
+            "for _, it in ipairs(arr) do "
+            "  if it.expireAtMs and tonumber(it.expireAtMs) > nowMs then "
+            "    kept[#kept + 1] = it "
+            "    if not matchIdx and it.mfaType and bit.band(tonumber(it.mfaType), qType) ~= 0 then "
+            "      matchIdx = #kept "
+            "    end "
+            "  end "
+            "end "
+            "local function saveKept() "
+            "  if #kept == 0 then redis.call('DEL', KEYS[1]) return end "
+            "  local maxExp = nowMs + 1000 "
+            "  for _, it in ipairs(kept) do "
+            "    if tonumber(it.expireAtMs) > maxExp then maxExp = tonumber(it.expireAtMs) end "
+            "  end "
+            "  local ttl = math.max(1, math.ceil((maxExp - nowMs) / 1000)) "
+            "  redis.call('SET', KEYS[1], cjson.encode(kept), 'EX', ttl) "
+            "end "
+            "if not matchIdx then saveKept() return 'NOT_FOUND' end "
+            "local target = kept[matchIdx] "
+            "if target.code == inputCode then "
+            "  if isConsume then table.remove(kept, matchIdx) saveKept() end "
+            "  return 'OK' "
+            "end "
+            "local fails = (tonumber(target.failureCount) or 0) + 1 "
+            "if fails >= maxFail then "
+            "  table.remove(kept, matchIdx) saveKept() return 'TOO_MANY' "
+            "end "
+            "target.failureCount = fails "
+            "saveKept() "
+            "return 'WRONG'";
+
+        auto res = redis->EvalString(
+            kVerifyLua,
+            {MfaRedisKey(_channelType, baseInfo)},
+            {
+                std::to_string(NowEpochMs()),
+                std::to_string(static_cast<uint32_t>(type)),
+                code,
+                isConsume ? "1" : "0",
+                std::to_string(kMaxVerifyFailures)
+            });
+        if (!res || *res == "NOT_FOUND") {
+            errorMsg = "验证码不存在或已过期";
+            return false;
+        }
+        if (*res == "OK") {
+            errorMsg.clear();
+            return true;
+        }
+        if (*res == "TOO_MANY") {
+            errorMsg = "验证码错误次数过多，请重新获取";
+            return false;
+        }
+        errorMsg = "验证码错误";
+        return false;
+    }
+
     ClearExpired();
     auto target = GetCodePair(baseInfo, type);
     if (!target) {
@@ -81,6 +208,47 @@ void MFAChannelBase::ClearExpired() {
 }
 
 bool MFAChannelBase::AddCodePairToList(std::shared_ptr<ICodePair> codePair) {
+    if (auto *redis = ActiveRedis()) {
+        if (!codePair || !codePair->IsEverythingAllSet())
+            return false;
+        static const char *kAddLua =
+            "local nowMs = tonumber(ARGV[1]) "
+            "local newType = tonumber(ARGV[2]) "
+            "local newCode = ARGV[3] "
+            "local newExp = tonumber(ARGV[4]) "
+            "local raw = redis.call('GET', KEYS[1]) "
+            "local kept = {} "
+            "if raw then "
+            "  local ok, arr = pcall(cjson.decode, raw) "
+            "  if ok and type(arr) == 'table' then "
+            "    for _, it in ipairs(arr) do "
+            "      if it.expireAtMs and tonumber(it.expireAtMs) > nowMs and tonumber(it.mfaType) ~= newType then "
+            "        kept[#kept + 1] = it "
+            "      end "
+            "    end "
+            "  end "
+            "end "
+            "kept[#kept + 1] = {mfaType=newType, code=newCode, expireAtMs=newExp, failureCount=0} "
+            "local maxExp = newExp "
+            "for _, it in ipairs(kept) do "
+            "  if tonumber(it.expireAtMs) > maxExp then maxExp = tonumber(it.expireAtMs) end "
+            "end "
+            "local ttl = math.max(1, math.ceil((maxExp - nowMs) / 1000)) "
+            "redis.call('SET', KEYS[1], cjson.encode(kept), 'EX', ttl) "
+            "return '1'";
+
+        auto res = redis->EvalString(
+            kAddLua,
+            {MfaRedisKey(_channelType, codePair->BaseInfo())},
+            {
+                std::to_string(NowEpochMs()),
+                std::to_string(static_cast<uint32_t>(codePair->MFAType())),
+                codePair->Code(),
+                std::to_string(TimePointToEpochMs(codePair->ExpireTime()))
+            });
+        return res.has_value() && *res == "1";
+    }
+
     ClearExpired();
     if (!codePair->IsEverythingAllSet())
         return false;

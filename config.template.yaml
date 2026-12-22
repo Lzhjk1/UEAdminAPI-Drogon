@@ -55,6 +55,7 @@ custom_config:
 
   # 服务器域名
   ServerHost: "[这里填服务器域名]"
+  DownloadCdn: ""               # 安装包全量下载加速：填 CDN 域名（如 https://dl.uesoft.com）；留空 = 源站直连
 
   # 内置 AI 模型代理（/api/ai/chat）
   # Key 只保存在服务端；客户端登录后凭令牌使用，不再要求用户自备 Key。
@@ -190,6 +191,18 @@ custom_config:
   # 意见反馈截图存储（登录器「我的 → 意见反馈」）
   Feedback:
     StoreDir: "./uploads/feedback"   # 截图落盘目录，需可写
+
+  # 外部 Redis 会话/验证码存储 (蓝绿/多实例部署强烈建议开启；亦可通过 UE_REDIS_* 环境变量覆盖)
+  Redis:
+    Enable: false          # false 时退回进程内内存存储
+    Host: "127.0.0.1"      # Redis 服务器地址 (环境变量 UE_REDIS_HOST)
+    Port: 6379             # 端口 (环境变量 UE_REDIS_PORT)
+    Username: ""           # ACL 用户名，无则留空 (环境变量 UE_REDIS_USERNAME)
+    Password: ""           # 认证密码 (环境变量 UE_REDIS_PASSWORD)
+    Db: 0                  # 数据库编号 (环境变量 UE_REDIS_DB)
+    KeyPrefix: "ueadmin:"  # 键前缀，多套环境共用实例时用于隔离 (UE_REDIS_PREFIX)
+    TimeoutMs: 2000        # 读写超时毫秒数 (UE_REDIS_TIMEOUT_MS)
+    PoolSize: 8            # 最大空闲连接池大小
 
   # 测试模式配置 (自动化测试用, 生产环境务必保持 Enable: false)
   TestMode:

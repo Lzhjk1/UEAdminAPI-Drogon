@@ -123,7 +123,10 @@ def test_engineer_cannot_edit(seeded_vendor_org, logged_client):
 
 
 def test_readable_by_any_logged_in_user(seeded_vendor_org, logged_client):
-    """读清单不受限：普通工程师也能拿到模型列表（客户端要用它渲染选择器）。"""
+    """读清单不受限：普通工程师也能拿到模型列表（客户端要用它渲染选择器）。
+
+    但只给倍率、不给采购单价：单价属厂商成本，价目表与基准价也一并不下发。
+    """
     client = logged_client(seeded_vendor_org.eng_name,
                            seeded_vendor_org.eng_password)
     body = client._request("GET", "/api/ai/models", check=False)
@@ -131,8 +134,11 @@ def test_readable_by_any_logged_in_user(seeded_vendor_org, logged_client):
     data = body.get("data") or {}
     assert isinstance(data.get("models"), list)
     assert data.get("canEdit") is False
-    # 基准单价要下发，前端才能把「单价 → 倍率」即时折算给管理员看
-    assert data.get("basePricePerMillion") == 2.0
+    for model in data.get("models") or []:
+        assert "price" not in model, model
+        assert model.get("multiplier") is not None, model
+    assert "priceTable" not in data
+    assert "basePricePerMillion" not in data
 
 
 def test_anonymous_cannot_read(logged_client, seeded_vendor_org):

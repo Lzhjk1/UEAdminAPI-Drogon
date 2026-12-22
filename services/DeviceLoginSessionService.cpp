@@ -1,10 +1,13 @@
 #include "DeviceLoginSessionService.h"
+#include "utils/RedisStore.h"
 
 #include <drogon/utils/Utilities.h>
+#include <json/json.h>
 #include <openssl/rand.h>
 #include <algorithm>
 #include <cctype>
 #include <random>
+#include <sstream>
 #include <trantor/utils/Logger.h>
 
 namespace UEAdminAPI {
@@ -40,6 +43,60 @@ std::string FormatUserCode(const std::string &raw) {
         return raw;
     }
     return raw.substr(0, 4) + "-" + raw.substr(4);
+}
+
+UEAdminAPI::utils::RedisStore *ActiveRedis() {
+    auto *r = UEAdminAPI::utils::RedisStore::Instance();
+    return (r && r->IsEnabled()) ? r : nullptr;
+}
+
+std::string SessRedisKey(const std::string &deviceCode) {
+    return "dev_login:sess:" + deviceCode;
+}
+
+std::string UCodeRedisKey(const std::string &normalizedUserCode) {
+    return "dev_login:ucode:" + normalizedUserCode;
+}
+
+int64_t NowEpochMs() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+}
+
+int64_t TimePointToEpochMs(std::chrono::system_clock::time_point tp) {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(tp.time_since_epoch()).count();
+}
+
+std::string SerializeSessionJson(const DeviceLoginSessionInfo &info, int64_t lastPollMs) {
+    Json::Value root;
+    root["userCode"] = info.userCode;
+    root["redirectUri"] = info.redirectUri;
+    root["userId"] = info.userId;
+    root["intervalSec"] = info.intervalSec;
+    root["lastPollMs"] = static_cast<Json::Int64>(lastPollMs);
+    root["expiresAtMs"] = static_cast<Json::Int64>(TimePointToEpochMs(info.expiresAt));
+    Json::StreamWriterBuilder wb;
+    wb["indentation"] = "";
+    return Json::writeString(wb, root);
+}
+
+bool DeserializeSessionJson(const std::string &raw, DeviceLoginSessionInfo &out) {
+    Json::Value root;
+    Json::CharReaderBuilder rb;
+    std::string errs;
+    std::istringstream iss(raw);
+    if (!Json::parseFromStream(rb, iss, &root, &errs) || !root.isObject()) {
+        return false;
+    }
+    out.userCode = root["userCode"].asString();
+    out.redirectUri = root["redirectUri"].asString();
+    out.userId = root["userId"].asInt();
+    out.intervalSec = root["intervalSec"].asInt();
+    if (out.intervalSec <= 0) out.intervalSec = 5;
+    out.expiresAt = std::chrono::system_clock::time_point(
+        std::chrono::milliseconds(root["expiresAtMs"].asInt64()));
+    out.lastPoll = std::chrono::steady_clock::time_point{};
+    return true;
 }
 
 } // namespace
@@ -104,6 +161,45 @@ void DeviceLoginSessionService::EraseSessionLocked(const std::string &deviceCode
 }
 
 DeviceAuthorization DeviceLoginSessionService::CreateSession(const std::string &redirectUri) {
+    if (auto *redis = ActiveRedis()) {
+        DeviceAuthorization authorization;
+        authorization.deviceCode = GenerateDeviceCode();
+        authorization.expiresIn = _expireSeconds;
+        authorization.interval = _intervalSeconds;
+
+        std::string normalized;
+        for (int attempt = 0; attempt < 20; ++attempt) {
+            std::string candidate = GenerateUserCode();
+            if (redis->SetNxEx(UCodeRedisKey(candidate), authorization.deviceCode, _expireSeconds)) {
+                normalized = candidate;
+                break;
+            }
+        }
+        if (normalized.empty()) {
+            LOG_ERROR << "DeviceLoginSessionService: 无法生成唯一 user_code";
+            authorization.deviceCode.clear();
+            return authorization;
+        }
+
+        DeviceLoginSessionInfo info;
+        info.userCode = normalized;
+        info.redirectUri = redirectUri;
+        info.userId = -1;
+        info.intervalSec = _intervalSeconds;
+        info.expiresAt = std::chrono::system_clock::now() + std::chrono::seconds(_expireSeconds);
+
+        if (!redis->SetEx(SessRedisKey(authorization.deviceCode),
+                          SerializeSessionJson(info, 0),
+                          _expireSeconds)) {
+            redis->Del(UCodeRedisKey(normalized));
+            authorization.deviceCode.clear();
+            return authorization;
+        }
+
+        authorization.userCode = FormatUserCode(normalized);
+        return authorization;
+    }
+
     std::lock_guard<std::mutex> lock(_mutex);
 
     DeviceAuthorization authorization;
@@ -147,6 +243,25 @@ std::optional<DeviceLoginSessionInfo> DeviceLoginSessionService::FindByUserCode(
         return std::nullopt;
     }
 
+    if (auto *redis = ActiveRedis()) {
+        auto deviceCode = redis->Get(UCodeRedisKey(normalized));
+        if (!deviceCode || deviceCode->empty()) {
+            return std::nullopt;
+        }
+        auto raw = redis->Get(SessRedisKey(*deviceCode));
+        if (!raw) {
+            redis->Del(UCodeRedisKey(normalized));
+            return std::nullopt;
+        }
+        DeviceLoginSessionInfo info;
+        if (!DeserializeSessionJson(*raw, info) || IsExpired(info)) {
+            redis->Del(SessRedisKey(*deviceCode));
+            redis->Del(UCodeRedisKey(normalized));
+            return std::nullopt;
+        }
+        return info;
+    }
+
     std::lock_guard<std::mutex> lock(_mutex);
     std::string deviceCode;
     if (!_userCodeIndex->findAndFetch(normalized, deviceCode)) {
@@ -169,6 +284,35 @@ bool DeviceLoginSessionService::MarkLoggedInByUserCode(const std::string &userCo
     const std::string normalized = NormalizeUserCode(userCode);
     if (normalized.empty()) {
         return false;
+    }
+
+    if (auto *redis = ActiveRedis()) {
+        auto deviceCode = redis->Get(UCodeRedisKey(normalized));
+        if (!deviceCode || deviceCode->empty()) {
+            return false;
+        }
+        static const char *kMarkLua =
+            "local raw = redis.call('GET', KEYS[1]) "
+            "if not raw then redis.call('DEL', KEYS[2]) return '0' end "
+            "local ok, s = pcall(cjson.decode, raw) "
+            "if not ok or type(s) ~= 'table' then "
+            "  redis.call('DEL', KEYS[1], KEYS[2]) return '0' "
+            "end "
+            "local nowMs = tonumber(ARGV[1]) "
+            "if (tonumber(s.expiresAtMs) or 0) <= nowMs then "
+            "  redis.call('DEL', KEYS[1], KEYS[2]) return '0' "
+            "end "
+            "if (tonumber(s.userId) or -1) > 0 then return '0' end "
+            "s.userId = tonumber(ARGV[2]) "
+            "s.lastPollMs = 0 "
+            "local ttl = math.max(1, math.ceil((tonumber(s.expiresAtMs) - nowMs) / 1000)) "
+            "redis.call('SET', KEYS[1], cjson.encode(s), 'EX', ttl) "
+            "return '1'";
+        auto res = redis->EvalString(
+            kMarkLua,
+            {SessRedisKey(*deviceCode), UCodeRedisKey(normalized)},
+            {std::to_string(NowEpochMs()), std::to_string(userId)});
+        return res.has_value() && *res == "1";
     }
 
     std::lock_guard<std::mutex> lock(_mutex);
@@ -196,6 +340,63 @@ bool DeviceLoginSessionService::MarkLoggedInByUserCode(const std::string &userCo
 DeviceLoginSessionService::PollStatus DeviceLoginSessionService::PollAndConsume(
     const std::string &deviceCode, DeviceLoginSessionInfo &out) {
     if (deviceCode.empty()) {
+        return PollStatus::NotFound;
+    }
+
+    if (auto *redis = ActiveRedis()) {
+        static const char *kPollLua =
+            "local raw = redis.call('GET', KEYS[1]) "
+            "if not raw then return 'NOT_FOUND' end "
+            "local ok, s = pcall(cjson.decode, raw) "
+            "if not ok or type(s) ~= 'table' then "
+            "  redis.call('DEL', KEYS[1]) return 'NOT_FOUND' "
+            "end "
+            "local nowMs = tonumber(ARGV[1]) "
+            "local prefix = ARGV[2] "
+            "local ucodeKey = (s.userCode and s.userCode ~= '') and (prefix .. 'dev_login:ucode:' .. s.userCode) or nil "
+            "if (tonumber(s.expiresAtMs) or 0) <= nowMs then "
+            "  redis.call('DEL', KEYS[1]) "
+            "  if ucodeKey then redis.call('DEL', ucodeKey) end "
+            "  return 'NOT_FOUND' "
+            "end "
+            "local lastPollMs = tonumber(s.lastPollMs) or 0 "
+            "local intervalSec = tonumber(s.intervalSec) or 5 "
+            "if lastPollMs > 0 and (nowMs - lastPollMs) < (intervalSec * 1000) then "
+            "  intervalSec = math.min(intervalSec + 5, 60) "
+            "  s.intervalSec = intervalSec "
+            "  local ttl = math.max(1, math.ceil((tonumber(s.expiresAtMs) - nowMs) / 1000)) "
+            "  redis.call('SET', KEYS[1], cjson.encode(s), 'EX', ttl) "
+            "  return 'SLOW_DOWN|' .. cjson.encode(s) "
+            "end "
+            "s.lastPollMs = nowMs "
+            "if (tonumber(s.userId) or -1) > 0 then "
+            "  redis.call('DEL', KEYS[1]) "
+            "  if ucodeKey then redis.call('DEL', ucodeKey) end "
+            "  return 'AUTHORIZED|' .. cjson.encode(s) "
+            "end "
+            "local ttl = math.max(1, math.ceil((tonumber(s.expiresAtMs) - nowMs) / 1000)) "
+            "redis.call('SET', KEYS[1], cjson.encode(s), 'EX', ttl) "
+            "return 'PENDING|' .. cjson.encode(s)";
+
+        auto res = redis->EvalString(
+            kPollLua,
+            {SessRedisKey(deviceCode)},
+            {std::to_string(NowEpochMs()), redis->KeyPrefix()});
+        if (!res || *res == "NOT_FOUND") {
+            return PollStatus::NotFound;
+        }
+        auto sep = res->find('|');
+        if (sep == std::string::npos) {
+            return PollStatus::NotFound;
+        }
+        const std::string tag = res->substr(0, sep);
+        const std::string jsonStr = res->substr(sep + 1);
+        if (!DeserializeSessionJson(jsonStr, out)) {
+            return PollStatus::NotFound;
+        }
+        if (tag == "SLOW_DOWN") return PollStatus::SlowDown;
+        if (tag == "AUTHORIZED") return PollStatus::Authorized;
+        if (tag == "PENDING") return PollStatus::Pending;
         return PollStatus::NotFound;
     }
 

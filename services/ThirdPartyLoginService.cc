@@ -20,6 +20,7 @@
 #include "services/MFAService.h"
 #include "utils/MFA/MFA_Channels.h"
 #include "utils/MFA/MFACodePair.h"
+#include "utils/RedisStore.h"
 #include <numeric>
 
 using namespace drogon;
@@ -131,6 +132,76 @@ int FindBoundUserId(const std::string &openId, int platformId) {
     }
 }
 
+UEAdminAPI::utils::RedisStore *ActiveRedis() {
+    auto *r = UEAdminAPI::utils::RedisStore::Instance();
+    return (r && r->IsEnabled()) ? r : nullptr;
+}
+
+std::string ThirdPartyRedisKey(UEAdminAPI::utils::EnumThirdPartyPlatform platform,
+                               const std::string &code) {
+    return "third_login:" + ThirdPartyPlatformToString(platform, true) + ":" + code;
+}
+
+int64_t NowEpochMs() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+}
+
+int64_t TimePointToEpochMs(std::chrono::system_clock::time_point tp) {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(tp.time_since_epoch()).count();
+}
+
+int RemainingTtlSec(std::chrono::system_clock::time_point expTp) {
+    const int64_t diffMs = TimePointToEpochMs(expTp) - NowEpochMs();
+    return static_cast<int>(std::max<int64_t>(1, (diffMs + 999) / 1000));
+}
+
+std::string SerializeThirdPartyValue(const ThirdPartyLoginValue &v) {
+    std::lock_guard<std::recursive_mutex> lk(v.mutex);
+    Json::Value root;
+    root["code"] = v.code;
+    root["verifyCode"] = v.verifyCode;
+    root["authorizationCode"] = v.authorizationCode;
+    root["accessToken"] = v.accessToken;
+    root["refreshToken"] = v.refreshToken;
+    root["openId"] = v.openId;
+    root["nickName"] = v.nickName;
+    root["avatarImgUrl"] = v.avatarImgUrl;
+    root["userCode"] = v.userCode;
+    root["expireAtMs"] = static_cast<Json::Int64>(TimePointToEpochMs(v.expireTime));
+    root["consumed"] = v.consumed;
+    root["ready"] = v.ready;
+    Json::StreamWriterBuilder wb;
+    wb["indentation"] = "";
+    return Json::writeString(wb, root);
+}
+
+std::shared_ptr<ThirdPartyLoginValue> DeserializeThirdPartyValue(const std::string &raw) {
+    Json::Value root;
+    Json::CharReaderBuilder rb;
+    std::string errs;
+    std::istringstream iss(raw);
+    if (!Json::parseFromStream(rb, iss, &root, &errs) || !root.isObject()) {
+        return nullptr;
+    }
+    const auto expTp = std::chrono::system_clock::time_point(
+        std::chrono::milliseconds(root["expireAtMs"].asInt64()));
+    auto val = std::make_shared<ThirdPartyLoginValue>(
+        root["code"].asString(),
+        root["verifyCode"].asString(),
+        expTp);
+    val->authorizationCode = root["authorizationCode"].asString();
+    val->accessToken = root["accessToken"].asString();
+    val->refreshToken = root["refreshToken"].asString();
+    val->openId = root["openId"].asString();
+    val->nickName = root["nickName"].asString();
+    val->avatarImgUrl = root["avatarImgUrl"].asString();
+    val->userCode = root["userCode"].asString();
+    val->consumed = root["consumed"].asBool();
+    val->ready = root["ready"].asBool();
+    return val;
+}
+
 } // namespace
 
 // ThirdPartyLoginValue 实现
@@ -206,6 +277,16 @@ ThirdPartyLoginPlatformBase::checkAndGetPlatformConfig(const UEAdminAPI::utils::
 }
 
 drogon::Task<std::shared_ptr<ThirdPartyLoginValue>> ThirdPartyLoginPlatformBase::getLoginValue(const std::string& code) {
+    if (auto *redis = ActiveRedis()) {
+        auto raw = redis->Get(ThirdPartyRedisKey(platform, code));
+        if (!raw) co_return nullptr;
+        auto val = DeserializeThirdPartyValue(*raw);
+        if (!val || val->isExpired()) {
+            redis->Del(ThirdPartyRedisKey(platform, code));
+            co_return nullptr;
+        }
+        co_return val;
+    }
     std::shared_lock<std::shared_mutex> lock(mutex);
     auto it = std::find_if(loginValues.begin(), loginValues.end(),
                           [&code](const std::shared_ptr<ThirdPartyLoginValue>& value) {
@@ -215,6 +296,15 @@ drogon::Task<std::shared_ptr<ThirdPartyLoginValue>> ThirdPartyLoginPlatformBase:
 }
 
 drogon::Task<bool> ThirdPartyLoginPlatformBase::verifyTheCode(const std::string& code, const std::string& verifyCode) {
+    if (ActiveRedis()) {
+        auto value = co_await getLoginValue(code);
+        if (!value) {
+            co_return false;
+        }
+        std::lock_guard<std::recursive_mutex> valueLock(value->mutex);
+        co_return value->verifyCode == verifyCode && !value->consumed;
+    }
+
     std::unique_lock<std::shared_mutex> lock(mutex);
     auto it = std::find_if(loginValues.begin(), loginValues.end(),
                           [&code](const std::shared_ptr<ThirdPartyLoginValue>& value) {
@@ -240,6 +330,21 @@ drogon::Task<bool> ThirdPartyLoginPlatformBase::verifyTheCode(const std::string&
 }
 
 drogon::Task<std::shared_ptr<ThirdPartyLoginValue>> ThirdPartyLoginPlatformBase::createNewThirdLoginValue() {
+    if (auto *redis = ActiveRedis()) {
+        const std::string verifyCode = RandomGenerator::getRandNumberStr(6);
+        for (int attempt = 0; attempt < 20; ++attempt) {
+            const std::string newCode = RandomGenerator::getRandNumberStr(10);
+            auto newLoginValue = std::make_shared<ThirdPartyLoginValue>(newCode, verifyCode);
+            const int ttlSec = RemainingTtlSec(newLoginValue->expireTime);
+            if (redis->SetNxEx(ThirdPartyRedisKey(platform, newCode),
+                               SerializeThirdPartyValue(*newLoginValue), ttlSec)) {
+                co_return newLoginValue;
+            }
+        }
+        LOG_ERROR << "ThirdPartyLoginPlatformBase: Redis 无法分配唯一 code";
+        co_return nullptr;
+    }
+
     co_await clearExpired();
     std::unique_lock<std::shared_mutex> lock(mutex);
 
@@ -261,6 +366,9 @@ drogon::Task<std::shared_ptr<ThirdPartyLoginValue>> ThirdPartyLoginPlatformBase:
 }
 
 drogon::Task<void> ThirdPartyLoginPlatformBase::clearExpired() {
+    if (ActiveRedis()) {
+        co_return;
+    }
     std::unique_lock<std::shared_mutex> lock(mutex);
     loginValues.erase(
         std::remove_if(loginValues.begin(), loginValues.end(),
@@ -272,7 +380,29 @@ drogon::Task<void> ThirdPartyLoginPlatformBase::clearExpired() {
     co_return;
 }
 
+drogon::Task<void> ThirdPartyLoginPlatformBase::saveLoginValue(const std::shared_ptr<ThirdPartyLoginValue>& value) {
+    if (auto *redis = ActiveRedis()) {
+        if (value && !value->code.empty()) {
+            const int ttlSec = RemainingTtlSec(value->expireTime);
+            redis->SetEx(ThirdPartyRedisKey(platform, value->code),
+                         SerializeThirdPartyValue(*value), ttlSec);
+        }
+    }
+    co_return;
+}
+
 drogon::Task<void> ThirdPartyLoginPlatformBase::consumeLoginValue(const std::string& code) {
+    if (ActiveRedis()) {
+        auto value = co_await getLoginValue(code);
+        if (value) {
+            {
+                std::lock_guard<std::recursive_mutex> valueLock(value->mutex);
+                value->consumed = true;
+            }
+            co_await saveLoginValue(value);
+        }
+        co_return;
+    }
     std::unique_lock<std::shared_mutex> lock(mutex);
     auto it = std::find_if(loginValues.begin(), loginValues.end(),
                           [&code](const std::shared_ptr<ThirdPartyLoginValue>& value) {
@@ -570,24 +700,17 @@ drogon::Task<std::string> ThirdPartyLoginPlatform_QQ::getThirdPartyUserNickName(
 }
 
 drogon::Task<bool> ThirdPartyLoginPlatform_QQ::callBack(const std::string& code, const std::string& state) {
-    std::shared_ptr<ThirdPartyLoginValue> targetValue;
-    {
-        std::shared_lock<std::shared_mutex> lock(mutex);
-        auto it = std::find_if(loginValues.begin(), loginValues.end(),
-                              [&state](const std::shared_ptr<ThirdPartyLoginValue>& value) {
-                                  return value->code == state;
-                              });
-        if (it == loginValues.end()) {
-            LOG_ERROR << "QQ平台回调失败, 找不到对应的登录值, Code: " << code << ", State: " << state;
-            co_return false;
-        }
-        targetValue = *it;
+    std::shared_ptr<ThirdPartyLoginValue> targetValue = co_await getLoginValue(state);
+    if (!targetValue) {
+        LOG_ERROR << "QQ平台回调失败, 找不到对应的登录值, Code: " << code << ", State: " << state;
+        co_return false;
     }
 
     {
         std::lock_guard<std::recursive_mutex> valueLock(targetValue->mutex);
         targetValue->authorizationCode = code;
     }
+    co_await saveLoginValue(targetValue);
 
     // TODO: 代码风格差异, 之后考虑要不要统一
     // TODO: 这样的get, set函数风格我觉得不好, getset应该属于loginvalue, 而不是platform, 也就是调用方式应为loginvalue->getAccessToken()这样,
@@ -602,6 +725,7 @@ drogon::Task<bool> ThirdPartyLoginPlatform_QQ::callBack(const std::string& code,
         targetValue->expireTime = std::chrono::system_clock::now() + std::chrono::minutes(10);
         targetValue->ready = true;
     }
+    co_await saveLoginValue(targetValue);
     
     LOG_INFO << "QQ平台回调成功, Code: " << code << ", State: " << state
              << " AccessToken = " << accessToken
@@ -848,24 +972,17 @@ drogon::Task<std::string> ThirdPartyLoginPlatform_WeChat::getThirdPartyUserNickN
 }
 
 drogon::Task<bool> ThirdPartyLoginPlatform_WeChat::callBack(const std::string& code, const std::string& state) {
-    std::shared_ptr<ThirdPartyLoginValue> targetValue;
-    {
-        std::shared_lock<std::shared_mutex> lock(mutex);
-        auto it = std::find_if(loginValues.begin(), loginValues.end(),
-                              [&state](const std::shared_ptr<ThirdPartyLoginValue>& value) {
-                                  return value->code == state;
-                              });
-        if (it == loginValues.end()) {
-            LOG_ERROR << "微信平台回调失败, 找不到对应的登录值, Code: " << code << ", State: " << state;
-            co_return false;
-        }
-        targetValue = *it;
+    std::shared_ptr<ThirdPartyLoginValue> targetValue = co_await getLoginValue(state);
+    if (!targetValue) {
+        LOG_ERROR << "微信平台回调失败, 找不到对应的登录值, Code: " << code << ", State: " << state;
+        co_return false;
     }
 
     {
         std::lock_guard<std::recursive_mutex> valueLock(targetValue->mutex);
         targetValue->authorizationCode = code;
     }
+    co_await saveLoginValue(targetValue);
 
     std::string accessToken = co_await getAccessToken(targetValue);
     std::string openId = co_await getOpenId(targetValue);
@@ -873,8 +990,10 @@ drogon::Task<bool> ThirdPartyLoginPlatform_WeChat::callBack(const std::string& c
     
     {
         std::lock_guard<std::recursive_mutex> valueLock(targetValue->mutex);
+        targetValue->expireTime = std::chrono::system_clock::now() + std::chrono::minutes(10);
         targetValue->ready = true;
     }
+    co_await saveLoginValue(targetValue);
     
     LOG_INFO << "微信平台回调成功, Code: " << code << ", State: " << state
              << " AccessToken = " << accessToken
@@ -974,12 +1093,20 @@ drogon::Task<UEAdminAPI::utils::HttpResult> ThirdPartyLoginService::GetLoginUrl(
         co_return result;
     }
     auto loginValue = co_await platformService->createNewThirdLoginValue();
+    if (!loginValue) {
+        result.setResult(ApiErrorCode::ApiError_InternalError, "创建第三方登录会话失败");
+        co_return result;
+    }
     std::string authUrl = co_await platformService->getAuthorizationUrl(loginValue);
 
     // 设备登录页发起时记录 user_code，回调按第三方 code 反查后定位设备会话。
     // user_code 是公开短码，不能用来领取 token；secret 是设备侧保存的 device_code。
     if (!userCode.empty()) {
-        loginValue->userCode = userCode;
+        {
+            std::lock_guard<std::recursive_mutex> lk(loginValue->mutex);
+            loginValue->userCode = userCode;
+        }
+        co_await platformService->saveLoginValue(loginValue);
     }
 
     result.jsondata["code"] = loginValue->code;

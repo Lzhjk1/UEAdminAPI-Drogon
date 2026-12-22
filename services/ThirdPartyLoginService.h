@@ -70,6 +70,7 @@ public:
     virtual drogon::Task<bool> callBack(const std::string& code, const std::string& state) = 0;
     virtual drogon::Task<std::string> saveInfoToDB(std::shared_ptr<ThirdPartyLoginValue> value) = 0;
     virtual drogon::Task<void> consumeLoginValue(const std::string& code) = 0;
+    virtual drogon::Task<void> saveLoginValue(const std::shared_ptr<ThirdPartyLoginValue>& value) = 0;
 
     virtual UEAdminAPI::utils::EnumThirdPartyPlatform getPlatform() const = 0;
     virtual std::string getRedirectUrl() const = 0;
@@ -89,6 +90,7 @@ public:
     drogon::Task<std::shared_ptr<ThirdPartyLoginValue>> createNewThirdLoginValue() override;
     drogon::Task<void> clearExpired() override;
     drogon::Task<void> consumeLoginValue(const std::string& code) override;
+    drogon::Task<void> saveLoginValue(const std::shared_ptr<ThirdPartyLoginValue>& value) override;
 
     UEAdminAPI::utils::EnumThirdPartyPlatform getPlatform() const override {
         return platform;
