@@ -638,7 +638,8 @@ HttpResult UpdateService::CheckUpdate(int userId,
         result.jsondata["notes"] = row["notes"].isNull() ? "" : PublicNotesText(row["notes"].as<std::string>());
         result.jsondata["publishedAt"] = row["published_at"].isNull() ? "" : row["published_at"].as<std::string>();
         // 全量包：配置了 DownloadCdn 则走 CDN（公共下载接口无需鉴权、可缓存）
-        result.jsondata["downloadUrl"] = DownloadBase() + latestVersion;
+        // 公共下载接口按 product 参数定位安装包（缺省会落到 pdms），必须显式带上
+        result.jsondata["downloadUrl"] = DownloadBase() + latestVersion + "?product=" + product;
 
         // 差量包：基线精确匹配且已发布才下发；downloadUrl 始终是全量包，老客户端行为不变
         result.jsondata["packageKind"] = "full";
