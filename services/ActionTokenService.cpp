@@ -4,8 +4,10 @@
 #include "services/MFAService.h"
 #include "models/User.h"
 #include "utils/ApiErrorCodes.h"
+#include "utils/RedisStore.h"
 #include <algorithm>
 #include <cctype>
+#include <sstream>
 
 using namespace UEAdminAPI::utils;
 
@@ -31,6 +33,42 @@ std::string NormalizeTarget(const std::string& rawTarget) {
     }
 
     return normalized;
+}
+
+UEAdminAPI::utils::RedisStore* ActiveRedis() {
+    auto* r = UEAdminAPI::utils::RedisStore::Instance();
+    return (r && r->IsEnabled()) ? r : nullptr;
+}
+
+std::string ActionRedisKey(const std::string& token) {
+    return "action_token:" + token;
+}
+
+std::string SerializeActionInfo(const ActionTokenInfo& info) {
+    Json::Value root;
+    root["userId"] = info.userId;
+    root["mfaType"] = static_cast<Json::UInt>(static_cast<uint32_t>(info.mfaType));
+    root["boundTarget"] = info.boundTarget;
+    root["retryCount"] = info.retryCount;
+    Json::StreamWriterBuilder wb;
+    wb["indentation"] = "";
+    return Json::writeString(wb, root);
+}
+
+std::optional<ActionTokenInfo> DeserializeActionInfo(const std::string& raw) {
+    Json::Value root;
+    Json::CharReaderBuilder rb;
+    std::string errs;
+    std::istringstream iss(raw);
+    if (!Json::parseFromStream(rb, iss, &root, &errs) || !root.isObject()) {
+        return std::nullopt;
+    }
+    ActionTokenInfo info;
+    info.userId = root["userId"].asInt();
+    info.mfaType = static_cast<eMFAType>(root["mfaType"].asUInt());
+    info.boundTarget = root["boundTarget"].asString();
+    info.retryCount = root["retryCount"].asInt();
+    return info;
 }
 }
 
@@ -100,7 +138,13 @@ std::string ActionTokenService::GenerateToken(int userId, eMFAType mfaType, cons
     info.boundTarget = NormalizeTarget(boundTarget);
 
     // 存入缓存并设置过期时间
-    _tokenCache->insert(token, info, _expireSeconds);
+    if (auto* redis = ActiveRedis()) {
+        if (!redis->SetEx(ActionRedisKey(token), SerializeActionInfo(info), _expireSeconds)) {
+            LOG_ERROR << "ActionToken 写入 Redis 失败";
+        }
+    } else {
+        _tokenCache->insert(token, info, _expireSeconds);
+    }
 
     return token;
 }
@@ -119,7 +163,17 @@ bool ActionTokenService::VerifyToken(const std::string& token, eMFAType expected
     }
 
     ActionTokenInfo info;
-    bool found = _tokenCache->findAndFetch(token, info);
+    bool found = false;
+    if (auto* redis = ActiveRedis()) {
+        if (auto raw = redis->Get(ActionRedisKey(token))) {
+            if (auto parsed = DeserializeActionInfo(*raw)) {
+                info = *parsed;
+                found = true;
+            }
+        }
+    } else {
+        found = _tokenCache->findAndFetch(token, info);
+    }
     if (!found) {
         return false;
     }
@@ -140,6 +194,10 @@ bool ActionTokenService::VerifyToken(const std::string& token, eMFAType expected
 }
 
 void ActionTokenService::ConsumeToken(const std::string& token) {
+    if (auto* redis = ActiveRedis()) {
+        redis->Del(ActionRedisKey(token));
+        return;
+    }
     _tokenCache->erase(token);
 }
 
@@ -149,13 +207,24 @@ std::optional<ActionTokenInfo> ActionTokenService::ExtractToken(const std::strin
     }
 
     ActionTokenInfo info;
-    bool found = _tokenCache->findAndFetch(token, info);
+    bool found = false;
+    if (auto* redis = ActiveRedis()) {
+        if (auto raw = redis->GetDel(ActionRedisKey(token))) {
+            if (auto parsed = DeserializeActionInfo(*raw)) {
+                info = *parsed;
+                found = true;
+            }
+        }
+    } else {
+        found = _tokenCache->findAndFetch(token, info);
+        if (found) {
+            // 立即删除，防止并发竞争
+            _tokenCache->erase(token);
+        }
+    }
     if (!found) {
         return std::nullopt;
     }
-
-    // 立即删除，防止并发竞争
-    _tokenCache->erase(token);
 
     bool needTargetMatch = (info.userId <= 0 && !info.boundTarget.empty());
     if (needTargetMatch) {
@@ -183,7 +252,11 @@ void ActionTokenService::RestoreToken(const std::string& token, const ActionToke
     newInfo.retryCount++;
     
     // 重新存入缓存，剩余时间会自动重新计算或按原定过期时间（这里简化为重新开始计时）
-    _tokenCache->insert(token, newInfo, _expireSeconds);
+    if (auto* redis = ActiveRedis()) {
+        redis->SetEx(ActionRedisKey(token), SerializeActionInfo(newInfo), _expireSeconds);
+    } else {
+        _tokenCache->insert(token, newInfo, _expireSeconds);
+    }
 }
 
 drogon::Task<UEAdminAPI::utils::HttpResult> ActionTokenService::GenerateTokenCore(int userId, const std::string& mfaTypeStr, const std::string& mfaCode, const std::string& target) {

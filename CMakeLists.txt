@@ -39,6 +39,9 @@ find_package(jwt-cpp CONFIG REQUIRED)
 find_package(ZLIB REQUIRED)
 find_package(OpenSSL REQUIRED)
 target_link_libraries(${PROJECT_NAME} PRIVATE Drogon::Drogon jwt-cpp::jwt-cpp ZLIB::ZLIB OpenSSL::Crypto)
+if (WIN32)
+    target_link_libraries(${PROJECT_NAME} PRIVATE ws2_32)
+endif ()
 
 # 检查C++标准
 if (CMAKE_CXX_STANDARD LESS 17)
