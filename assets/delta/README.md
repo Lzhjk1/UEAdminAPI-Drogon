@@ -64,3 +64,12 @@ NSIS-3 中文文件名，不要换回去。
 
 - `AutoPDMS-project-setup.nsi`：**UTF-16 LE with BOM**（`FF FE`）。改成 UTF-8 会让 `makensis` 在第 5 行报错。
 - 其余 `.nsh` / `.txt`：UTF-8 with BOM。
+
+## 自动差量配置要点
+
+上传新全量包时，后台会按 `Installer.DeltaAuto` 自动排队生成“上一发布版本 → 新版本”的差量包，全量发布会带动差量一起生效。部署时检查：
+
+- `Installer.DeltaAuto: true`，且 `Installer.DeltaAssetsDir` 指向包含本目录文件的容器内路径。
+- `Installer.DeltaTempDir` 必须配置为**绝对路径**（如 `/mnt/project/ueadmin-api-drogon/uploads/delta-tmp`）。相对路径会让 `!include "${DELTA_INCLUDE}"` 按 NSI 脚本所在目录解析而找不到 `delta_files.nsh`；服务端应保持可写且与 `/srv/ue-installers` 同一块大盘。
+- `Installer.MakensisPath` 指向容器内真实可执行的 `makensis`（如 `/usr/bin/makensis`），可用 `GET /api/admin/update/delta/health` 检查 `ok: true`。
+- `Installer.DeltaForceGroups` 为整组强制随全量替换的目录前缀（逗号分隔），命中这些前缀的改动不进入差量；默认值见 `services/DeltaBuilder.cc` 的 `ForceGroups`。

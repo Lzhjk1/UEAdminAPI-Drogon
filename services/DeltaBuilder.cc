@@ -1086,7 +1086,11 @@ void RunJob(int installerId)
         UpdateJob(db, jobId, 1, "解包新旧安装器");
 
         const std::string uuid = drogon::utils::getUuid();
-        const fs::path work = DeltaTempBase() / ("ueap-delta-" + uuid);
+        // DeltaTempDir 允许配置成相对路径（默认 ./uploads/delta-tmp），而 makensis
+        // 解析 !include 时以 NSI 脚本所在目录为基准，导致新生成的 delta_files.nsh
+        // 找不到。这里把工作目录固定为绝对路径，后续所有派生路径（base/target/
+        // delta_files.nsh）都随之绝对化。
+        const fs::path work = fs::absolute(DeltaTempBase()) / ("ueap-delta-" + uuid);
         struct TempGuard
         {
             fs::path path;
