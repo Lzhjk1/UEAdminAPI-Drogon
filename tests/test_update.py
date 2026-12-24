@@ -1,4 +1,4 @@
-﻿"""在线更新回归用例（检查 / 上传 / 发布 / 下载）
+"""在线更新回归用例（检查 / 上传 / 发布 / 下载）
 
 依赖 seeded_org 夹具（直连数据库种入账号）；运行方式见 test_team_bootstrap.py 顶部说明。
 """
@@ -104,6 +104,37 @@ def test_ueaicad_free_team_update_allowed(seeded_org, logged_client):
     assert admin.update_check("11.7.100")["data"]["reason"] == "not_paid"
 
 
+def test_vendor_team_update_allowed_without_subscription(seeded_org, logged_client):
+    """厂商团队的所有有效成员视为已付费并开通在线更新，无需付费订阅或授权记录。"""
+    from conftest import _psql  # noqa: PLC0415
+
+    _psql(f"update team set is_vendor = true where id = {seeded_org.team_id}")
+    _psql(
+        "insert into team_member(team_id, user_id, role_id, status) "
+        f"select {seeded_org.team_id}, {seeded_org.vendor_id}, id, 1 "
+        "from role where code = 'team_admin'"
+    )
+    admin = logged_client(seeded_org.admin_name, seeded_org.admin_password)
+    vendor = logged_client(seeded_org.vendor_name, seeded_org.vendor_password)
+
+    # 库里没有任何 team_subscription / team_feature_auth 记录，仍应通过付费与授权门禁
+    data = admin.update_check("11.7.100")["data"]
+    assert data["hasUpdate"] is False
+    assert data["reason"] == "no_package"
+
+    version = "11.7.996"
+    uploaded = vendor.admin_upload_installer(version, FAKE_EXE + b"V", build_no=996)["data"]
+    vendor.admin_publish_installer(uploaded["id"])
+    data = admin.update_check("11.7.100")["data"]
+    assert data["hasUpdate"] is True
+    assert data["version"] == version
+    assert data["reason"] == "ok"
+
+    resp = admin.update_download_raw(version)
+    assert resp.status_code == 200
+    assert resp.content == FAKE_EXE + b"V"
+
+
 def test_upload_publish_and_download(seeded_org, logged_client):
     admin = logged_client(seeded_org.admin_name, seeded_org.admin_password)
     vendor = logged_client(seeded_org.vendor_name, seeded_org.vendor_password)
@@ -127,7 +158,7 @@ def test_upload_publish_and_download(seeded_org, logged_client):
     assert data["version"] == version
     assert data["sha256"] == uploaded["sha256"]
     assert data["sizeBytes"] == len(FAKE_EXE)
-    assert data["downloadUrl"].endswith("/api/update/download/" + version)
+    assert data["downloadUrl"].endswith("/api/update/download/" + version + "?product=pdms")
 
     resp = admin.update_download_raw(version)
     assert resp.status_code == 200
@@ -358,7 +389,7 @@ def test_delta_check_prefers_matching_baseline(seeded_org, logged_client):
     # 草稿差量不生效：仍是全量
     data = admin.update_check("11.7.929")["data"]
     assert data["packageKind"] == "full"
-    assert data["downloadUrl"].endswith("/api/update/download/11.7.930")
+    assert data["downloadUrl"].endswith("/api/update/download/11.7.930?product=pdms")
 
     vendor.admin_publish_delta(delta["id"])
 
@@ -368,7 +399,7 @@ def test_delta_check_prefers_matching_baseline(seeded_org, logged_client):
     assert data["packageKind"] == "delta"
     assert data["deltaFromVersion"] == "11.7.929"
     assert data["version"] == "11.7.930"
-    assert data["downloadUrl"].endswith("/api/update/download/11.7.930")
+    assert data["downloadUrl"].endswith("/api/update/download/11.7.930?product=pdms")
     assert "kind=delta" not in data["downloadUrl"]
     assert "kind=delta" in data["deltaDownloadUrl"] and "fromVersion=11.7.929" in data["deltaDownloadUrl"]
     assert data["deltaSizeBytes"] == len(DELTA_EXE)
