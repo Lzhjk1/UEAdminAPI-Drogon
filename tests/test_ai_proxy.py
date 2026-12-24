@@ -187,8 +187,8 @@ def test_ai_proxy_token_plan_roundtrip(seeded_org, tmp_path):
         usage = client._request("GET", "/api/ai/usage", check=False)
         assert usage.get("code") == 0, usage
         assert usage["data"]["self"]["totalTokens"] == 16
-        assert usage["data"]["quota"]["monthlyTokens"] == 400000000
-        assert usage["data"]["quota"]["monthlyCredits"] == 4000
+        assert usage["data"]["quota"]["monthlyTokens"] == 500000000
+        assert usage["data"]["quota"]["monthlyCredits"] == 5000
 
         # 腾讯云套餐额度不足/限流：透传渠道错误，不记用量
         _MockUpstream.mode = "quota"

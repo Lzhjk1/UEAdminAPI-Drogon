@@ -35,12 +35,12 @@ def test_price_wins_over_hand_set_multiplier(seeded_org, logged_client):
              "multiplier": 0.1, "enabled": True},
         ])
         assert body.get("code") == 0, body
-        assert body["data"]["basePricePerMillion"] == 2.0, body
+        assert body["data"]["basePricePerMillion"] == 1.1, body
         models = _catalog(client)
         hit = [m for m in models if m["id"] == "regress-price"]
         assert hit, models
-        # 4.0 / 2.0 = 2 倍；若 multiplier 生效会是 0.1
-        assert float(hit[0]["multiplier"]) == 2.0, hit[0]
+        # 4.0 / 1.1 = 3.636…，倍率保留一位小数后是 3.6；若手填的 0.1 生效会是 0.1
+        assert float(hit[0]["multiplier"]) == 3.6, hit[0]
         assert float(hit[0]["price"]) == 4.0, hit[0]
     finally:
         _save(client, original)
@@ -60,8 +60,8 @@ def test_legacy_multiplier_derives_price(seeded_org, logged_client):
         hit = [m for m in models if m["id"] == "regress-legacy"]
         assert hit, models
         assert float(hit[0]["multiplier"]) == 3.0, hit[0]
-        # 3 倍对应 ¥6.00 / 百万 tokens
-        assert float(hit[0]["price"]) == 6.0, hit[0]
+        # 3 倍 × 1.10 元/M 基准 = ¥3.30 / 百万 tokens
+        assert abs(float(hit[0]["price"]) - 3.3) < 1e-9, hit[0]
     finally:
         _save(client, original)
 

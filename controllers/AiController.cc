@@ -235,9 +235,11 @@ struct AiSettings
     std::vector<int> alertThresholds{70, 85, 95};
 };
 
-// 积分基准单价：1 积分 = 10 万 tokens，基准模型 2 元 / 百万 tokens，
-// 所以 2.00 元 / M 正好是 1 倍积分。上游单价除以它得到倍率。
-constexpr double kAiBasePricePerMillion = 2.00;
+// 积分基准单价：1 积分 = 10 万 tokens，基准模型 1.10 元 / 百万 tokens，
+// 所以 1.10 元 / M 正好是 1 倍积分。上游单价除以它得到倍率。
+// 取 1.10 而非 2.00：对齐 hy4-flash 真实加权采购价（约 0.875 元/M）加薄利，
+// 后台"填单价反推倍率"才不会把 1.0 倍错算成 2 元/百万。
+constexpr double kAiBasePricePerMillion = 1.10;
 
 double AiMultiplierFromPrice(double price)
 {
@@ -935,7 +937,7 @@ void RecordUsage(int userId, const TokenUsage &usage, const AiUpstream &upstream
     }
 }
 
-int TokenQuotaForPlan(const std::string &plan, bool trial)
+long long TokenQuotaForPlan(const std::string &plan, bool trial)
 {
     Json::Value quota;
     const auto custom = drogon::app().getCustomConfig();
@@ -969,15 +971,24 @@ int TokenQuotaForPlan(const std::string &plan, bool trial)
     }
     if (key == "plus")
     {
-        return 400000000;
+        // 5,000 积分/月 = 500M tokens。加量包 500 积分卖 59 元（0.118/积分），
+        // 必须高于套餐单价（6800/60000 = 0.1133/积分），否则加购比升级便宜，
+        // 会让用户只买包不升套餐（WorkBuddy 的溢价是 2.86 倍）。
+        return 500000000;
     }
     if (key == "pro")
     {
-        return 1000000000;
+        // 10,000 → 12,500 积分/月（1.25G tokens）。
+        // 16800/150000 = 0.1120 元/积分，必须低于 plus 的 0.1133，
+        // 否则就是「买大套餐反而更贵」。
+        return 1250000000;
     }
     if (key == "max")
     {
-        return 2000000000;
+        // 20,000 → 30,000 积分/月（3G tokens）。
+        // 39800/360000 = 0.1106 元/积分，最低，梯度单调递减。
+        // 3e9 已超出 int32，必须带 LL 后缀。
+        return 3000000000LL;
     }
     return 0;
 }

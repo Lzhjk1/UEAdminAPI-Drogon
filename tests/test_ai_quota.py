@@ -38,22 +38,22 @@ def _chat(client: ApiClient) -> dict:
 
 def test_plus_quota_exceeded(seeded_org, logged_client):
     _set_subscription(seeded_org.team_id, "ueaicad", "plus")
-    _seed_usage(seeded_org.team_id, seeded_org.admin_id, 400000000)
+    _seed_usage(seeded_org.team_id, seeded_org.admin_id, 500000000)
     client = logged_client(seeded_org.admin_name, seeded_org.admin_password)
 
     body = _chat(client)
     assert body["code"] == -914, body
     quota = body["data"]["quota"]
-    assert quota["monthlyTokens"] == 400000000
-    assert quota["monthlyCredits"] == 4000
-    assert quota["usedTokens"] >= 400000000
+    assert quota["monthlyTokens"] == 500000000
+    assert quota["monthlyCredits"] == 5000
+    assert quota["usedTokens"] >= 500000000
     assert quota["remainingTokens"] == 0
 
     usage = client._request("GET", "/api/ai/usage", check=False)
     assert usage["code"] == 0, usage
-    assert usage["data"]["quota"]["monthlyTokens"] == 400000000
-    assert usage["data"]["quota"]["monthlyCredits"] == 4000
-    assert usage["data"]["quota"]["usedTokens"] >= 400000000
+    assert usage["data"]["quota"]["monthlyTokens"] == 500000000
+    assert usage["data"]["quota"]["monthlyCredits"] == 5000
+    assert usage["data"]["quota"]["usedTokens"] >= 500000000
 
     _psql(f"delete from ai_usage_log where team_id = {seeded_org.team_id}")
 
@@ -99,7 +99,7 @@ def test_usage_endpoint_reports_weighted_credits(seeded_org, logged_client):
     混用高倍率模型时已用会被整数除法截断，所以这里锁死两条路径的一致性。
     """
     _set_subscription(seeded_org.team_id, "ueaicad", "plus")
-    _seed_usage(seeded_org.team_id, seeded_org.admin_id, 400000000)
+    _seed_usage(seeded_org.team_id, seeded_org.admin_id, 500000000)
     client = logged_client(seeded_org.admin_name, seeded_org.admin_password)
 
     usage = client._request("GET", "/api/ai/usage", check=False)
@@ -107,8 +107,8 @@ def test_usage_endpoint_reports_weighted_credits(seeded_org, logged_client):
     data = usage["data"]
 
     # 顶层字段对所有账号都下发（厂商/管理员没有 quota 时也能拿到已用）
-    assert data["usedTokens"] >= 400000000
-    assert round(float(data["usedCredits"]), 2) >= 4000.0
+    assert data["usedTokens"] >= 500000000
+    assert round(float(data["usedCredits"]), 2) >= 5000.0
 
     # quota 内的精度版必须与顶层完全一致
     quota = data["quota"]
