@@ -960,6 +960,10 @@ GitLab 相关接口目前使用独立的响应格式：
 - `hasSubscriptionRecord`：是否存在 `status=1` 的订阅记录（含已到期），用于区分“真存量”与“AutoPDMS-only / 已到期”。
 - 无团队时 `team` 字段缺失；无付费记录时 `startDate`/`endDate` 为空串、`active=false`、`plan=""`、`isTrial=false`、`remainingDays=0`；
   功能授权缺失视为关闭（账号级 `user_feature_auth` 覆盖团队级 `team_feature_auth`）。
+- **厂商团队**（`team.is_vendor=true` 且团队启用）：所有有效成员享最高权益，与库里是否有订阅/授权记录无关：
+  `vendorMax=true`，`subscription={startDate:"",endDate:"无限期",active:true,plan:"max",isTrial:false,remainingDays:0}`，
+  `products.pdms` 与 `products.ueaicad` 均 `active=true, source="vendor", endDate="无限期"`（`ueaicad.plan="max"`），
+  `featureAuth.cloud_project` 与 `featureAuth.online_update` 均为 `true`，`hasSubscriptionRecord` 仍反映实际记录是否存在。
 - `isTrial=true` 表示注册赠送的试用期：注册会同时写入平台与 AutoPDMS 两条同起止日试用记录（`plan="trial"`）；`remainingDays` 按北京时间自然日计算，到期当天仍为正数。
 - `addons`：当前有效加购；`credits` 为积分包当月额度（月末到期），`storageGb` 为云工程空间加购 GB（365 天有效）。
 - 试用/付费到期后仍可登录，客户端按 `subscription.active=false` 降级为免费版，详见 `docs/试用与订阅.md`。
@@ -975,6 +979,7 @@ GitLab 相关接口目前使用独立的响应格式：
 - `canGrantSuperAdmin`：仅厂商团队（`team.is_vendor=true`，当前为优易公司）且当前账号是超管时为 true；
   其他团队恒为 false，客户端据此隐藏「超级管理员」选项。
 - `roles` 是成员的全部角色；厂商团队会把系统角色 `super_admin` 一并返回，显示为「超级管理员」。
+- 厂商团队（`team.is_vendor=true`）返回的 `vendorMax=true`，`subscription` 与两个产品均按无限期最高权益返回：`active=true`、`plan="max"`、`endDate="无限期"`，`products.pdms`/`products.ueaicad` 的 `source="vendor"`。
 - **错误码**: `-802` 用户不属于任何团队
 
 ### 8.3 团队管理员新建成员 (Create Member)
@@ -1291,6 +1296,7 @@ GitLab 相关接口目前使用独立的响应格式：
 ## 11. 在线更新（安装包分发）
 
 > 客户端只有在 **已登录 + 团队已付费 + 已开通 online_update 授权** 时才能看到/下载安装包。
+> **厂商团队**（`team.is_vendor=true`）的所有有效成员视为已付费且已开通 `online_update`（无限期），不要求库里有订阅/授权记录；团队停用仍返回 `reason=team_disabled`。
 > 安装包存放在 `custom_config.Installer.StoreDir`（默认 `./installers`），由本服务直出下载（前面可再挂 nginx）。
 > 上传接口需要 `multipart/form-data`，服务端已把请求体上限放宽到 2GB，超过 8MB 的部分落临时文件。
 

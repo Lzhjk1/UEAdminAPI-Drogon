@@ -202,12 +202,14 @@ def test_vendor_team_regular_members_get_max_entitlements(seeded_org, logged_cli
     assert boot["vendorMax"] is True
     assert boot["subscription"]["active"] is True
     assert boot["subscription"]["plan"] == "max"
-    assert boot["subscription"]["endDate"] == ""
+    assert boot["subscription"]["endDate"] == "无限期"
     assert boot["products"]["ueaicad"]["active"] is True
     assert boot["products"]["ueaicad"]["source"] == "vendor"
     assert boot["products"]["ueaicad"]["plan"] == "max"
+    assert boot["products"]["ueaicad"]["endDate"] == "无限期"
     assert boot["products"]["pdms"]["active"] is True
     assert boot["products"]["pdms"]["source"] == "vendor"
+    assert boot["products"]["pdms"]["endDate"] == "无限期"
     assert boot["featureAuth"]["cloud_project"] is True
     assert boot["featureAuth"]["online_update"] is True
 
@@ -216,8 +218,11 @@ def test_vendor_team_regular_members_get_max_entitlements(seeded_org, logged_cli
     assert team["isVendor"] is True
     assert team["canGrantSuperAdmin"] is False
     assert team["subscription"]["plan"] == "max"
+    assert team["subscription"]["endDate"] == "无限期"
     assert team["products"]["ueaicad"]["plan"] == "max"
+    assert team["products"]["ueaicad"]["endDate"] == "无限期"
     assert team["products"]["pdms"]["source"] == "vendor"
+    assert team["products"]["pdms"]["endDate"] == "无限期"
 
     # 离开厂商团队后不再享最高权益
     _psql(

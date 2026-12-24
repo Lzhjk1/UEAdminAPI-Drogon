@@ -243,6 +243,7 @@ AccessState QueryAccess(const std::shared_ptr<drogon::orm::DbClient> &db, int us
     AccessState state;
     auto rows = db->execSqlSync(
         "select t.id as team_id, t.status as team_status, "
+        "       coalesce(t.is_vendor, false) as is_vendor, "
         "       (s.end_date is not null and s.end_date >= (now() at time zone 'Asia/Shanghai')::date) as paid, "
         "       (s.end_date is not null) as ever_subscribed, "
         "       coalesce(uf.enabled, tf.enabled, false) as update_auth "
@@ -264,6 +265,14 @@ AccessState QueryAccess(const std::shared_ptr<drogon::orm::DbClient> &db, int us
     state.paid = !rows[0]["paid"].isNull() && rows[0]["paid"].as<bool>();
     state.everSubscribed = !rows[0]["ever_subscribed"].isNull() && rows[0]["ever_subscribed"].as<bool>();
     state.updateAuth = !rows[0]["update_auth"].isNull() && rows[0]["update_auth"].as<bool>();
+    // 厂商团队的所有有效成员自动享最高权益与在线更新授权（付费期视为无限期），
+    // 与 TeamService 的 vendorMax 同口径，避免厂商团队被判成「团队未付费」。
+    if (!rows[0]["is_vendor"].isNull() && rows[0]["is_vendor"].as<bool>())
+    {
+        state.paid = true;
+        state.everSubscribed = true;
+        state.updateAuth = true;
+    }
     return state;
 }
 

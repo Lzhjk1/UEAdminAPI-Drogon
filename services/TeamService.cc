@@ -590,10 +590,16 @@ void ApplyVendorProducts(Json::Value &products)
 {
     products["pdms"]["active"] = true;
     products["pdms"]["source"] = "vendor";
+    products["pdms"]["startDate"] = "";
+    products["pdms"]["endDate"] = "无限期";
+    products["pdms"]["remainingDays"] = 0;
     products["ueaicad"]["active"] = true;
     products["ueaicad"]["source"] = "vendor";
     products["ueaicad"]["plan"] = "max";
+    products["ueaicad"]["startDate"] = "";
+    products["ueaicad"]["endDate"] = "无限期";
     products["ueaicad"]["isTrial"] = false;
+    products["ueaicad"]["remainingDays"] = 0;
 }
 
 // 团队级功能授权（缺失即关闭）；账号级覆盖只在 GetBootstrap 里叠加
@@ -854,7 +860,7 @@ HttpResult TeamService::GetBootstrap(int userId)
         if (vendorMax)
         {
             result.jsondata["subscription"]["startDate"] = "";
-            result.jsondata["subscription"]["endDate"] = "";
+            result.jsondata["subscription"]["endDate"] = "无限期";
             result.jsondata["subscription"]["active"] = true;
             result.jsondata["subscription"]["plan"] = "max";
             result.jsondata["subscription"]["isTrial"] = false;
@@ -989,7 +995,7 @@ HttpResult TeamService::GetTeam(int userId)
         if (vendorMax)
         {
             companySubscription["startDate"] = "";
-            companySubscription["endDate"] = "";
+            companySubscription["endDate"] = "无限期";
             companySubscription["active"] = true;
             companySubscription["plan"] = "max";
             companySubscription["isTrial"] = false;
