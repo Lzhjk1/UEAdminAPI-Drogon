@@ -27,6 +27,13 @@ def test_admin_overview_settings_includes_price_table(seeded_vendor_org, logged_
     assert abs(float(table["hy4-flash"]) - 0.88) < 1e-9
     assert abs(float(table["glm-5.4"]) - 13.0) < 1e-9
     assert abs(float(table["kimi-k3.1-pro"]) - 26.75) < 1e-9
+    # 2026-12-31 官方价目表新增的新上线模型（广州目录价，DeepSeek 取高峰）
+    assert abs(float(table["deepseek-v4.1-flash-1214"]) - 3.50) < 1e-9
+    assert abs(float(table["kimi-k3.2-flash"]) - 3.50) < 1e-9
+    assert abs(float(table["minimax-m4-highspeed"]) - 17.50) < 1e-9
+    assert abs(float(table["minimax-m3.1-flash"]) - 1.75) < 1e-9
+    assert abs(float(table["minimax-m3"]) - 7.35) < 1e-9
+    assert abs(float(table["step-5"]) - 10.25) < 1e-9
     assert abs(float(settings["basePricePerMillion"]) - 1.1) < 1e-9
 
 

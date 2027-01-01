@@ -1036,7 +1036,12 @@ static bool CanEditModels(int userId)
 // 官方价目表：键是上游 model id，值是「输入:输出 = 3:1 折算的综合单价」
 // （元 / 百万 tokens）。只用于管理端「添加模型」时的默认单价，落库仍以
 // 管理员填的 price 为准；config 的 AI.PriceTable 非空时整表覆盖。
-// 来源：腾讯云 TokenHub 模型价格 2026-12-10 版（广州，目录价；DeepSeek 取高峰价）。
+// 来源：腾讯云 TokenHub 模型价格（广州，目录价，2026-12-31 版）
+//   https://cloud.tencent.com/document/product/1823/130055
+// 综合单价 = 输入 × 75% + 输出 × 25%，四舍五入到分。
+// 保守取价：DeepSeek 峰谷计费取高峰价；MiniMax-M3 取最大上下文档（512k+）。
+// Hy4 限时五折不参与折算，按目录价计（与此前口径一致）。
+// 图像/视频/3D/语音/向量等非语言模型不在此表，按各自计费方式手填。
 Json::Value AiPriceTable()
 {
     const auto custom = drogon::app().getCustomConfig();
@@ -1047,14 +1052,51 @@ Json::Value AiPriceTable()
         return custom["AI"]["PriceTable"];
     }
     Json::Value table(Json::objectValue);
+    // 混元
     table["hy4-flash"] = 0.88;
     table["hy4"] = 9.00;
+    table["hy-mt3-pro"] = 0.88;
+    table["hy-mt2-pro"] = 0.88;
+    table["hy-mt3-plus"] = 0.88;
+    table["hy-mt2-plus"] = 0.88;
+    table["hy-mt3-lite"] = 0.53;
+    table["hy-mt2-lite"] = 0.53;
+    // DeepSeek（高峰价）
     table["deepseek-v4.1-flash-1017"] = 3.50;
+    table["deepseek-v4.1-flash-1214"] = 3.50;
+    table["deepseek-v4.1-flash"] = 3.50;
+    table["deepseek/deepseek-flash"] = 3.50;
+    table["deepseek-v4.1-flash-economy"] = 2.80;
+    table["deepseek-v4-pro-202606"] = 13.50;
+    table["deepseek-v4-pro-0813"] = 13.50;
+    table["deepseek/deepseek-v4-pro-0813"] = 13.50;
+    table["deepseek/deepseek-v4-pro"] = 13.50;
+    table["deepseek-v4-pro"] = 15.00;
+    // GLM
     table["glm-5.4"] = 13.00;
+    table["glm-5.3"] = 13.00;
+    table["glm-5.2"] = 13.00;
     table["glm-5.3-flashx"] = 3.25;
     table["glm-5.3-flash"] = 1.30;
+    // Kimi
+    table["kimi-k3.2-flash"] = 3.50;
     table["kimi-k3.1-pro"] = 26.75;
+    table["kimi-k3.1-pro-highspeed"] = 53.50;
+    table["kimi-k3"] = 40.00;
+    table["kimi-k2.8-preview"] = 11.63;
+    table["kimi-k2.7-code-highspeed"] = 23.25;
+    table["kimi-k2.7-code"] = 11.63;
+    table["kimi-k2.6"] = 11.63;
+    // MiniMax
     table["minimax-m4"] = 8.75;
+    table["minimax-m4-highspeed"] = 17.50;
+    table["minimax-m3.1-flash"] = 1.75;
+    table["minimax-m3"] = 7.35;
+    // MiMo / Step
+    table["mimo-v2.6-pro"] = 3.75;
+    table["mimo-v2.6-flash"] = 1.25;
+    table["step-5"] = 10.25;
+    table["step-5-preview"] = 10.25;
     return table;
 }
 

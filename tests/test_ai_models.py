@@ -164,16 +164,48 @@ def test_exposes_official_price_table(models_env):
     expected = {
         "hy4-flash": 0.88,
         "hy4": 9.00,
+        "hy-mt3-pro": 0.88,
+        "hy-mt2-pro": 0.88,
+        "hy-mt3-plus": 0.88,
+        "hy-mt2-plus": 0.88,
+        "hy-mt3-lite": 0.53,
+        "hy-mt2-lite": 0.53,
         "deepseek-v4.1-flash-1017": 3.50,
+        "deepseek-v4.1-flash-1214": 3.50,
+        "deepseek-v4.1-flash": 3.50,
+        "deepseek/deepseek-flash": 3.50,
+        "deepseek-v4.1-flash-economy": 2.80,
+        "deepseek-v4-pro-202606": 13.50,
+        "deepseek-v4-pro-0813": 13.50,
+        "deepseek/deepseek-v4-pro-0813": 13.50,
+        "deepseek/deepseek-v4-pro": 13.50,
+        "deepseek-v4-pro": 15.00,
         "glm-5.4": 13.00,
+        "glm-5.3": 13.00,
+        "glm-5.2": 13.00,
         "glm-5.3-flashx": 3.25,
         "glm-5.3-flash": 1.30,
+        "kimi-k3.2-flash": 3.50,
         "kimi-k3.1-pro": 26.75,
+        "kimi-k3.1-pro-highspeed": 53.50,
+        "kimi-k3": 40.00,
+        "kimi-k2.8-preview": 11.63,
+        "kimi-k2.7-code-highspeed": 23.25,
+        "kimi-k2.7-code": 11.63,
+        "kimi-k2.6": 11.63,
         "minimax-m4": 8.75,
+        "minimax-m4-highspeed": 17.50,
+        "minimax-m3.1-flash": 1.75,
+        "minimax-m3": 7.35,
+        "mimo-v2.6-pro": 3.75,
+        "mimo-v2.6-flash": 1.25,
+        "step-5": 10.25,
+        "step-5-preview": 10.25,
     }
     for model_id, price in expected.items():
         assert model_id in table, f"价目表缺少 {model_id}: {table}"
         assert abs(float(table[model_id]) - price) < 1e-6, (model_id, table[model_id])
+    assert len(table) == len(expected), f"价目表条目数不符: {sorted(set(table) ^ set(expected))}"
 
 
 def test_plain_user_does_not_receive_upstream_price(models_env, registered_email_account):
