@@ -1058,6 +1058,15 @@ Json::Value AiPriceTable()
     return table;
 }
 
+// 管理端设置响应附带价目表：管理页「从上游目录添加模型」靠它预填单价，
+// 落库单价仍以管理员在清单里填的为准；价目表不写入 ai_setting.data。
+Json::Value AiAdminSettingsJson(const AiSettings &settings)
+{
+    Json::Value data = AiSettingsToJson(settings);
+    data["priceTable"] = AiPriceTable();
+    return data;
+}
+
 // 内置模型的推理档位声明：键是发给上游的 model id。
 // 前半部分来自 TokenHub 官方文档《深度思考》推理深度配置表（2026-12）；
 // DeepSeek V4.1 Flash / Kimi K3.1 Pro / MiniMax M4、M3.1 Flash 官方表未列，
@@ -2111,7 +2120,7 @@ Task<HttpResponsePtr> AiController::adminOverview(HttpRequestPtr req)
         }
         result.jsondata["totals"] = summary;
         result.jsondata["upstreams"] = upstreams;
-        result.jsondata["settings"] = AiSettingsToJson(settings);
+        result.jsondata["settings"] = AiAdminSettingsJson(settings);
         result.jsondata["concurrency"]["active"] = active;
         result.jsondata["concurrency"]["limit"] = settings.globalConcurrency;
         result.setResult(ApiError_Success);
@@ -2127,7 +2136,7 @@ Task<HttpResponsePtr> AiController::adminOverview(HttpRequestPtr req)
 Task<HttpResponsePtr> AiController::adminSettings(HttpRequestPtr req)
 {
     HttpResult result;
-    result.jsondata = AiSettingsToJson(LoadAiSettings());
+    result.jsondata = AiAdminSettingsJson(LoadAiSettings());
     result.setResult(ApiError_Success);
     co_return JsonResponse(result);
 }
@@ -2158,7 +2167,7 @@ Task<HttpResponsePtr> AiController::adminSaveSettings(HttpRequestPtr req)
             "on conflict (id) do update set data = excluded.data, updated_at = now()",
             text);
         InvalidateAiSettings();
-        result.jsondata = AiSettingsToJson(settings);
+        result.jsondata = AiAdminSettingsJson(settings);
         result.setResult(ApiError_Success);
     }
     catch (const drogon::orm::DrogonDbException &e)

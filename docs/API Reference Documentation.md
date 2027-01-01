@@ -1630,8 +1630,8 @@ GitLab 相关接口目前使用独立的响应格式：
 
 厂商管理「AI 服务」页使用的管理接口，均需 `Authorization` + 厂商团队管理员/超级管理员：
 
-- `GET /api/admin/ai/overview`：本月平台用量/成本、并发占用、上游列表、模型与并发设置；
-- `GET|POST /api/admin/ai/settings`：开放模型清单（含上游综合单价与折算倍率）、`defaultModel`、全局/团队并发、TPM、排队秒数、告警阈值。**模型不再分档**，`tiers` 已下线；
+- `GET /api/admin/ai/overview`：本月平台用量/成本、并发占用、上游列表、模型与并发设置；`settings` 附带 `priceTable`（官方价目表，上游 model id → 综合单价 元/百万 tokens）与 `basePricePerMillion`，供管理页「从上游目录添加模型」预填单价；
+- `GET|POST /api/admin/ai/settings`：开放模型清单（含上游综合单价与折算倍率）、`defaultModel`、全局/团队并发、TPM、排队秒数、告警阈值。**模型不再分档**，`tiers` 已下线；响应同样附带 `priceTable` 与 `basePricePerMillion`（价目表不写入 `ai_setting.data`，落库单价仍以清单里管理员填的为准）；
 - `GET|POST /api/admin/ai/upstreams`、`POST /api/admin/ai/upstreams/delete`：平台上游 Key（订阅套餐/按量计费）+ 承载模型清单；`apiKey` 只写不读，列表只返回 `keyHint`；
 - `GET /api/admin/ai/teams`：有订阅/用量的团队、套餐、本月积分、AI 来源（平台池/自带 Key）。厂商团队没有订阅记录，但按实际权益返回 `plan="max"`（旗舰版）、`trial=false`、`endDate="无限期"`、`monthlyTokens/monthlyCredits=0`（不限额度）、`status="ok"`，不参与月度额度闸门；
 - `POST /api/admin/ai/teams/byok`、`POST /api/admin/ai/teams/byok/remove`：企业自带 Key 绑定/解绑，可同时限定该 Key 承载的模型。
