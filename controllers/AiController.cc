@@ -2666,7 +2666,7 @@ Task<HttpResponsePtr> AiController::adminTeams(HttpRequestPtr req)
     {
         auto rows = db->execSqlSync(
             std::string(
-                "select t.id, t.name, "
+                "select t.id, t.name, coalesce(t.is_vendor, false) as is_vendor, "
                 "  (select count(*) from team_member tm where tm.team_id=t.id and tm.status=1) as members, "
                 "  s.plan, coalesce(s.is_trial,false) as is_trial, "
                 "  to_char(s.end_date,'YYYY-MM-DD') as end_date, "
@@ -2685,18 +2685,23 @@ Task<HttpResponsePtr> AiController::adminTeams(HttpRequestPtr req)
         Json::Value items(Json::arrayValue);
         for (const auto &row : rows)
         {
+            const bool isVendor = row["is_vendor"].as<bool>();
+            // 厂商团队没有 team_subscription 记录，但全体成员自动享最高权益
+            // （见 TeamService::CheckSubscriptionAccess），套餐按旗舰版展示、无限期。
             const std::string plan =
-                row["plan"].isNull() ? "free" : row["plan"].as<std::string>();
-            const bool trial = row["is_trial"].as<bool>();
+                isVendor ? "max" : (row["plan"].isNull() ? "free" : row["plan"].as<std::string>());
+            const bool trial = isVendor ? false : row["is_trial"].as<bool>();
             const long long used = row["used_tokens"].as<long long>();
-            const long long quota = TokenQuotaForPlan(plan, trial);
+            // 厂商团队不参与月度额度闸门，不展示额度与「额度用完」状态。
+            const long long quota = isVendor ? 0 : TokenQuotaForPlan(plan, trial);
             Json::Value item;
             item["teamId"] = row["id"].as<int>();
             item["name"] = row["name"].as<std::string>();
             item["members"] = row["members"].as<int>();
             item["plan"] = plan;
             item["trial"] = trial;
-            item["endDate"] = row["end_date"].isNull() ? "" : row["end_date"].as<std::string>();
+            item["endDate"] = isVendor ? "无限期"
+                                       : (row["end_date"].isNull() ? "" : row["end_date"].as<std::string>());
             item["usedTokens"] = static_cast<Json::Int64>(used);
             item["monthlyTokens"] = static_cast<Json::Int64>(quota);
             item["usedCredits"] = static_cast<Json::Int64>(used / 100000);

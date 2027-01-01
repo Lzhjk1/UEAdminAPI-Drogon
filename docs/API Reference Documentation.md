@@ -1022,6 +1022,7 @@ GitLab 相关接口目前使用独立的响应格式：
 - **Method**: `GET`，需要 `Admin` 权限
 - **Response**: `data = { teams[]{ id, name, status, createdAt, subscription{startDate,endDate,active,plan,isTrial,remainingDays}, pdmsActive, hasSubscriptionRecord, memberCount } }`
 - `subscription` 为 UEAICAD 视图；`pdmsActive` 为有效的 AutoPDMS 授权（仅 `product='pdms'` 记录，不再由 UEAICAD 推导）；`paid/expired` 过滤仍按 UEAICAD。
+- 厂商团队（`is_vendor=true`）无订阅记录也按有效权益展示：`subscription.plan="max"`、`active=true`、`endDate="无限期"`、`isTrial=false`、`remainingDays=0`，`pdmsActive=true`；`paid` 过滤包含厂商团队，`expired` 过滤不含厂商团队。
 - **错误码**: `-807` 需要管理员权限（HTTP 403）
 
 ### 8.5 厂商后台：设置付费期 (Admin Set Subscription)
@@ -1069,6 +1070,7 @@ GitLab 相关接口目前使用独立的响应格式：
 }
 ```
 - 与 8.2 的区别：可指定任意团队，且额外返回创建者与团队状态。
+- `team.isVendor=true` 时，`subscription` 与 `products` 按厂商团队有效权益返回（旗舰版 `max`、无限期、`ueaicad.source="vendor"`），不因缺少订阅记录显示为空。
 - **错误码**: `-801` 团队不存在
 
 ### 8.8 厂商后台：团队改名 / 启停 (Admin Update Team)
@@ -1631,7 +1633,7 @@ GitLab 相关接口目前使用独立的响应格式：
 - `GET /api/admin/ai/overview`：本月平台用量/成本、并发占用、上游列表、模型与并发设置；
 - `GET|POST /api/admin/ai/settings`：开放模型清单（含上游综合单价与折算倍率）、`defaultModel`、全局/团队并发、TPM、排队秒数、告警阈值。**模型不再分档**，`tiers` 已下线；
 - `GET|POST /api/admin/ai/upstreams`、`POST /api/admin/ai/upstreams/delete`：平台上游 Key（订阅套餐/按量计费）+ 承载模型清单；`apiKey` 只写不读，列表只返回 `keyHint`；
-- `GET /api/admin/ai/teams`：有订阅/用量的团队、套餐、本月积分、AI 来源（平台池/自带 Key）；
+- `GET /api/admin/ai/teams`：有订阅/用量的团队、套餐、本月积分、AI 来源（平台池/自带 Key）。厂商团队没有订阅记录，但按实际权益返回 `plan="max"`（旗舰版）、`trial=false`、`endDate="无限期"`、`monthlyTokens/monthlyCredits=0`（不限额度）、`status="ok"`，不参与月度额度闸门；
 - `POST /api/admin/ai/teams/byok`、`POST /api/admin/ai/teams/byok/remove`：企业自带 Key 绑定/解绑，可同时限定该 Key 承载的模型。
 
 可选范围只看「开放模型清单」：厂商在设置页开放哪些模型，Studio 的模型菜单就列哪些，任何套餐都能选到全部开放模型，差别只在积分消耗（倍率 = 上游综合单价 ÷ 1.10 元/M）。

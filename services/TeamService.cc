@@ -1597,15 +1597,19 @@ HttpResult TeamService::AdminListTeams(bool paidOnly, bool expiredOnly)
         std::string having = "";
         if (paidOnly)
         {
-            having = " and (s.end_date is not null and s.end_date >= (now() at time zone 'Asia/Shanghai')::date)";
+            // 厂商团队没有订阅记录但无限期享有最高套餐，视同已付费有效。
+            having = " and ((s.end_date is not null and s.end_date >= (now() at time zone 'Asia/Shanghai')::date)"
+                     " or coalesce(t.is_vendor, false))";
         }
         else if (expiredOnly)
         {
-            having = " and (s.end_date is null or s.end_date < (now() at time zone 'Asia/Shanghai')::date)";
+            having = " and not coalesce(t.is_vendor, false)"
+                     " and (s.end_date is null or s.end_date < (now() at time zone 'Asia/Shanghai')::date)";
         }
 
         auto rows = db->execSqlSync(
-            "select t.id, t.name, t.status, to_char(t.created_at AT TIME ZONE 'Asia/Shanghai', 'YYYY-MM-DD') as created_at, "
+            "select t.id, t.name, t.status, coalesce(t.is_vendor, false) as is_vendor, "
+            "       to_char(t.created_at AT TIME ZONE 'Asia/Shanghai', 'YYYY-MM-DD') as created_at, "
             "       to_char(s.start_date, 'YYYY-MM-DD') as sub_start, "
             "       to_char(s.end_date, 'YYYY-MM-DD') as sub_end, "
             "       coalesce(s.is_trial, false) as is_trial, "
@@ -1639,7 +1643,18 @@ HttpResult TeamService::AdminListTeams(bool paidOnly, bool expiredOnly)
             t["subscription"]["isTrial"] = r["is_trial"].as<bool>();
             t["subscription"]["remainingDays"] =
                 r["remaining_days"].isNull() ? 0 : r["remaining_days"].as<int>();
-            t["pdmsActive"] = r["pdms_active"].as<bool>();
+            // 厂商团队无订阅记录也按旗舰版、无限期展示，与 GetTeam/Bootstrap 同口径。
+            const bool isVendor = r["is_vendor"].as<bool>();
+            if (isVendor)
+            {
+                t["subscription"]["startDate"] = "";
+                t["subscription"]["endDate"] = "无限期";
+                t["subscription"]["active"] = true;
+                t["subscription"]["plan"] = "max";
+                t["subscription"]["isTrial"] = false;
+                t["subscription"]["remainingDays"] = 0;
+            }
+            t["pdmsActive"] = isVendor ? true : r["pdms_active"].as<bool>();
             t["hasSubscriptionRecord"] = r["has_record"].as<bool>();
             t["memberCount"] = r["member_count"].as<int>();
             teams.append(t);
@@ -1806,6 +1821,17 @@ HttpResult TeamService::AdminGetTeam(int teamId)
         result.jsondata["subscription"] = LoadSubscription(db, teamId);
         result.jsondata["featureAuth"] = LoadFeatureAuth(db, teamId);
         auto ent = LoadProductEntitlements(db, teamId);
+        // 厂商团队的有效权益是旗舰版无限期，详情接口同样不能展示成「无订阅」。
+        if (isVendor)
+        {
+            result.jsondata["subscription"]["startDate"] = "";
+            result.jsondata["subscription"]["endDate"] = "无限期";
+            result.jsondata["subscription"]["active"] = true;
+            result.jsondata["subscription"]["plan"] = "max";
+            result.jsondata["subscription"]["isTrial"] = false;
+            result.jsondata["subscription"]["remainingDays"] = 0;
+            ApplyVendorProducts(ent.products);
+        }
         result.jsondata["hasSubscriptionRecord"] = ent.hasRecord;
         result.jsondata["products"] = ent.products;
         result.jsondata["members"] = LoadTeamMembers(db, teamId, isVendor);
